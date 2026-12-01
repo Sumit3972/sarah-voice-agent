@@ -19,6 +19,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -38,6 +39,9 @@ sealed class SttEvent {
     data class Final(val text: String) : SttEvent()
     data object SpeechStart : SttEvent()
     data object SpeechEnd : SttEvent()
+    data class EagerEndOfTurn(val text: String, val confidence: Double) : SttEvent()
+    data object TurnResumed : SttEvent()
+    data class SpeakerSegment(val text: String, val speakerId: Int?, val isFinal: Boolean, val speechFinal: Boolean) : SttEvent()
     data class EndOfTurn(val text: String, val confidence: Double) : SttEvent()
     data class Error(val message: String) : SttEvent()
 }
@@ -76,6 +80,9 @@ class DeepgramRealtimeWsClient {
                         "&smart_format=true" +
                         "&interim_results=true" +
                         "&vad_events=true" +
+                        "&endpointing=900" +
+                        "&utterance_end_ms=1800" +
+                        "&diarize=true" +
                         "&encoding=linear16" +
                         "&sample_rate=${PipelineConfig.SAMPLE_RATE_HZ}" +
                         "&channels=1"
@@ -84,6 +91,9 @@ class DeepgramRealtimeWsClient {
                     "${PipelineConfig.DEEPGRAM_V2_WS_BASE}" +
                         "?model=${PipelineConfig.DEEPGRAM_FLUX_MODEL}" +
                         "&keyterm=Sarah" +
+                        "&eot_threshold=0.82" +
+                        "&eager_eot_threshold=0.50" +
+                        "&eot_timeout_ms=3500" +
                         "&encoding=linear16" +
                         "&sample_rate=${PipelineConfig.SAMPLE_RATE_HZ}"
             }
@@ -95,15 +105,29 @@ class DeepgramRealtimeWsClient {
                 val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 when (type) {
                     "Results" -> {
-                        val txt = obj["channel"]?.jsonObject
+                        val alt0 = obj["channel"]?.jsonObject
                             ?.get("alternatives")?.jsonArray
                             ?.firstOrNull()?.jsonObject
-                            ?.get("transcript")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val txt = alt0?.get("transcript")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                         val isFinal = obj["is_final"]?.jsonPrimitive?.booleanOrNull == true
                         val speechFinal = obj["speech_final"]?.jsonPrimitive?.booleanOrNull == true
                         val out = mutableListOf<SttEvent>()
                         if (txt.isNotBlank()) {
                             out += if (isFinal) SttEvent.Final(txt) else SttEvent.Partial(txt)
+                            val wordsArr = alt0?.get("words")?.jsonArray
+                            if (wordsArr != null && wordsArr.isNotEmpty()) {
+                                val speakerCounts = mutableMapOf<Int, Int>()
+                                for (wEl in wordsArr) {
+                                    val spk = runCatching { wEl.jsonObject["speaker"]?.jsonPrimitive?.intOrNull }.getOrNull()
+                                    if (spk != null) {
+                                        speakerCounts[spk] = (speakerCounts[spk] ?: 0) + 1
+                                    }
+                                }
+                                val dominantSpeaker = speakerCounts.maxByOrNull { it.value }?.key
+                                if (dominantSpeaker != null) {
+                                    out += SttEvent.SpeakerSegment(txt, dominantSpeaker, isFinal, speechFinal)
+                                }
+                            }
                             if (speechFinal) out += SttEvent.SpeechEnd
                         }
                         out
@@ -122,8 +146,15 @@ class DeepgramRealtimeWsClient {
                                 out += SttEvent.SpeechStart
                                 if (txt.isNotBlank()) out += SttEvent.Partial(txt)
                             }
-                            "Update", "TurnResumed" -> {
+                            "Update" -> {
                                 if (txt.isNotBlank()) out += SttEvent.Partial(txt)
+                            }
+                            "TurnResumed" -> {
+                                out += SttEvent.TurnResumed
+                                if (txt.isNotBlank()) out += SttEvent.Partial(txt)
+                            }
+                            "EagerEndOfTurn" -> {
+                                if (txt.isNotBlank()) out += SttEvent.EagerEndOfTurn(txt, conf)
                             }
                             "EndOfTurn" -> {
                                 if (txt.isNotBlank()) {

@@ -38,7 +38,7 @@ class StreamingLlmRouter(
     }
 
     suspend fun generateDynamicAck(userUtterance: String, activePackage: String): String? {
-        return mercuryProvider.generateDynamicAck(userUtterance, activePackage)
+        return antigravityProvider.generateDynamicAck(userUtterance, activePackage)
     }
 
     suspend fun decideMidSpeechInterruption(
@@ -108,149 +108,19 @@ class StreamingLlmRouter(
         } else {
             context
         }
-        var handoffImage: String? = imageBase64
-        var handoffMime = imageMimeType
-        var handoffDigest = ""
+        val handoffImage: String? = imageBase64
+        val handoffMime = imageMimeType
         val ignoreNoiseToken = "[IGNORE_NOISE]"
-        val trigger = "[ESCALATE_GEMINI]"
-
-        if (decision.target == RouteDecisionTarget.MERCURY_FAST && handoffImage.isNullOrBlank()) {
-            var emittedAnyText = false
-            var escalated = false
-            val headBuf = StringBuilder()
-            var prefixResolved = decision.selectedTools.isNotEmpty() && !fromFollowUp
-
-            try {
-                mercuryProvider.streamTurn(
-                    context = effectiveContext,
-                    userText = userText,
-                    selectedTools = decision.selectedTools,
-                    sourceMessageId = sourceMessageId,
-                    reasoningEffort = if (decision.reasoningEffort.equals("high", ignoreCase = true)) "high" else "instant",
-                    visionDescriber = { b64, mime, prompt ->
-                        antigravityProvider.describeScreenImage(b64, mime, prompt)
-                    }
-                ).collect { event ->
-                    when (event) {
-                        is LlmStreamEvent.VisionHandoff -> {
-                            handoffImage = event.imageBase64
-                            handoffMime = event.mimeType
-                            handoffDigest = event.screenDigest
-                            escalated = true
-                            Log.i(PipelineConfig.LOG_TAG, "[LlmRouter] Vision screenshot captured -> handing off to Gemini")
-                        }
-                        is LlmStreamEvent.IgnoredNoise -> {
-                            emit(event)
-                            return@collect
-                        }
-                        is LlmStreamEvent.ToolExecuted -> emit(event)
-                        is LlmStreamEvent.TextDelta -> {
-                            if (prefixResolved) {
-                                emittedAnyText = true
-                                emit(event)
-                            } else {
-                                headBuf.append(event.delta)
-                                val trimmed = headBuf.toString().trimStart()
-                                val canEscalate = decision.selectedTools.isEmpty()
-                                val couldBeIgnore = ignoreNoiseToken.startsWith(trimmed, ignoreCase = true)
-                                val couldBeEscalate = canEscalate && trigger.startsWith(trimmed, ignoreCase = true)
-                                when {
-                                    trimmed.startsWith(ignoreNoiseToken, ignoreCase = true) -> {
-                                        if (fromFollowUp) {
-                                            Log.i(PipelineConfig.LOG_TAG, "[LlmRouter] Mercury 3 flagged follow-up as $ignoreNoiseToken")
-                                            emit(LlmStreamEvent.IgnoredNoise)
-                                            throw IgnoreNoiseSignal()
-                                        }
-                                        val cleaned = trimmed.substring(ignoreNoiseToken.length).trimStart()
-                                        headBuf.clear()
-                                        if (cleaned.isNotEmpty()) {
-                                            prefixResolved = true
-                                            emittedAnyText = true
-                                            emit(LlmStreamEvent.TextDelta(cleaned))
-                                        }
-                                    }
-                                    canEscalate && trimmed.startsWith(trigger, ignoreCase = true) -> {
-                                        escalated = true
-                                        throw SelfEscalateSignal()
-                                    }
-                                    trimmed.isNotEmpty() && (!trimmed.startsWith("[") ||
-                                        (!couldBeEscalate && !couldBeIgnore &&
-                                            (trimmed.contains(']') || trimmed.length >= maxOf(trigger.length, ignoreNoiseToken.length)))) -> {
-                                        prefixResolved = true
-                                        val out = headBuf.toString()
-                                        headBuf.clear()
-                                        emittedAnyText = true
-                                        emit(LlmStreamEvent.TextDelta(out))
-                                    }
-                                }
-                            }
-                        }
-                        is LlmStreamEvent.Completed -> {
-                            if (!prefixResolved && headBuf.isNotEmpty()) {
-                                val out = headBuf.toString()
-                                headBuf.clear()
-                                val trimmed = out.trimStart()
-                                if (trimmed.startsWith(ignoreNoiseToken, ignoreCase = true)) {
-                                    if (fromFollowUp) {
-                                        Log.i(PipelineConfig.LOG_TAG, "[LlmRouter] Mercury 3 flagged completed follow-up as $ignoreNoiseToken")
-                                        emit(LlmStreamEvent.IgnoredNoise)
-                                        throw IgnoreNoiseSignal()
-                                    }
-                                    val cleaned = trimmed.substring(ignoreNoiseToken.length).trimStart()
-                                    if (cleaned.isNotEmpty()) {
-                                        emittedAnyText = true
-                                        emit(LlmStreamEvent.TextDelta(cleaned))
-                                        emit(LlmStreamEvent.Completed(cleaned, SecretsProvider.inceptionChatModel()))
-                                    }
-                                    return@collect
-                                }
-                                if (decision.selectedTools.isEmpty() && trimmed.startsWith(trigger, ignoreCase = true)) {
-                                    escalated = true
-                                    throw SelfEscalateSignal()
-                                }
-                                emittedAnyText = true
-                                emit(LlmStreamEvent.TextDelta(out))
-                            }
-                            if (handoffImage.isNullOrBlank()) {
-                                emit(event)
-                            }
-                        }
-                    }
-                }
-                if (handoffImage.isNullOrBlank() && !escalated) return@flow
-            } catch (_: IgnoreNoiseSignal) {
-                return@flow
-            } catch (_: SelfEscalateSignal) {
-                escalated = true
-                Log.i(PipelineConfig.LOG_TAG, "[LlmRouter] Mercury 3 self-escalated to Gemini ($trigger)")
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                currentCoroutineContext().ensureActive()
-                Log.w(
-                    PipelineConfig.LOG_TAG,
-                    "[LlmRouter] Mercury 3 failed (emittedAny=$emittedAnyText): ${e.message}. Failing over to Gemini."
-                )
-                mercuryCircuitOpenUntilMs = System.currentTimeMillis() + 60_000L
-                if (emittedAnyText && !escalated && handoffImage.isNullOrBlank()) throw e
-            }
-        }
-
-        val escalatedPrompt = if (handoffDigest.isNotBlank()) {
-            "$userText\n\n[LATEST CAPTURED SCREEN STATE FOR VISUAL INSPECTION]\n$handoffDigest"
-        } else {
-            userText
-        }
 
         val geminiThinkingLevel = when (decision.reasoningEffort.trim().uppercase()) {
             "HIGH" -> "HIGH"
-            "LOW" -> "LOW"
+            "LOW", "INSTANT" -> "LOW"
             else -> "MEDIUM"
         }
 
         val geminiFlow = antigravityProvider.streamTurn(
             context = effectiveContext,
-            userText = escalatedPrompt,
+            userText = userText,
             selectedTools = decision.selectedTools,
             imageBase64 = handoffImage,
             imageMimeType = handoffMime,
@@ -321,14 +191,15 @@ class StreamingLlmRouter(
         sourceMessageId: Long? = null
     ): Flow<LlmStreamEvent> {
         val syntheticDecision = RoutingDecision(
-            target = if (imageBase64.isNullOrBlank()) RouteDecisionTarget.MERCURY_FAST else RouteDecisionTarget.GEMINI_SMART,
+            target = RouteDecisionTarget.GEMINI_SMART,
             intentMode = if (selectedTools.isNotEmpty()) IntentMode.TOOL_ACTION else IntentMode.PURE_CHAT,
             selectedTools = selectedTools,
             ackCategory = "none",
             spokenAckText = "",
             needsVision = !imageBase64.isNullOrBlank(),
             reason = "direct_fast_path",
-            latencyMs = 0L
+            latencyMs = 0L,
+            reasoningEffort = if (selectedTools.isEmpty() && imageBase64.isNullOrBlank()) "LOW" else "MEDIUM"
         )
         return streamWithDecision(syntheticDecision, context, userText, imageBase64, imageMimeType, sourceMessageId)
     }

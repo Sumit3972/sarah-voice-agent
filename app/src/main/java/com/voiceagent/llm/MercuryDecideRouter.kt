@@ -6,8 +6,12 @@ import com.voiceagent.config.SecretsProvider
 import com.voiceagent.orchestrator.VoiceCommandFilters
 import com.voiceagent.tools.SaraToolRegistry
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -117,6 +121,20 @@ class MercuryDecideRouter {
                 .toSet()
         }
 
+        internal fun parseCodivDecisionAnswers(rawBody: String): Map<String, JsonObject> {
+            val root = runCatching { Json.parseToJsonElement(rawBody).jsonObject }.getOrNull() ?: return emptyMap()
+            val arr = root["answers"]?.jsonArray ?: return emptyMap()
+            val out = linkedMapOf<String, JsonObject>()
+            for (el in arr) {
+                val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (name.isNotBlank()) {
+                    out[name] = obj
+                }
+            }
+            return out
+        }
+
         internal fun resolveTargetAndLevel(
             bundle: String,
             rawLevel: String,
@@ -194,120 +212,121 @@ class MercuryDecideRouter {
             )
         }
 
-        val apiKey = SecretsProvider.inceptionApiKey()
-        if (apiKey.isBlank()) {
-            return@withContext buildHeuristicDecision(
-                userUtterance, fallbackTools, activePackage, System.currentTimeMillis() - t0, "no_inception_key",
-                fromFollowUp = fromFollowUp, assistantAskedQuestion = assistantAskedQuestion
-            )
-        }
-
         if (!fromFollowUp && isConversationalOrMicCheck(userUtterance)) {
             val elapsed = System.currentTimeMillis() - t0
-            Log.i(PipelineConfig.LOG_TAG, "[MercuryDecide] ${elapsed}ms -> mode=PURE_CHAT (conversational_guard)")
+            Log.i(PipelineConfig.LOG_TAG, "[CodivDecide] ${elapsed}ms -> PURE_CHAT LOW (conversational_guard)")
             return@withContext RoutingDecision(
-                target = RouteDecisionTarget.MERCURY_FAST,
+                target = RouteDecisionTarget.GEMINI_SMART,
                 intentMode = IntentMode.PURE_CHAT,
                 selectedTools = emptySet(),
                 ackCategory = "none",
                 spokenAckText = "",
                 needsVision = false,
-                reason = "conversational_guard",
+                reason = "conversational_guard(LOW)",
                 latencyMs = elapsed,
-                reasoningEffort = "instant"
+                reasoningEffort = "LOW"
             )
         }
 
-        val url = "${SecretsProvider.inceptionBaseUrl().trimEnd('/')}/decisions"
+        val codivKey = SecretsProvider.codivApiKey()
+        if (codivKey.isBlank()) {
+            return@withContext buildLocalAntigravityDecision(
+                userUtterance = userUtterance,
+                fallbackTools = fallbackTools,
+                activePackage = activePackage,
+                elapsedMs = System.currentTimeMillis() - t0,
+                fromFollowUp = fromFollowUp,
+                assistantAskedQuestion = assistantAskedQuestion
+            )
+        }
+
+        val inputText = buildString {
+            append("Active app: ").append(activePackage.ifBlank { "unknown" }).append("\n")
+            if (recentContextSummary.isNotBlank()) {
+                append("Recent history:\n").append(recentContextSummary.take(PipelineConfig.DECIDE_STATE_MAX_CHARS)).append("\n")
+            }
+            append("Is followup without wakeword: ").append(fromFollowUp).append("\n")
+            if (lastAssistantReply.isNotBlank()) {
+                append("Last assistant reply: ").append(lastAssistantReply.take(300)).append("\n")
+            }
+            append("Assistant asked question: ").append(assistantAskedQuestion).append("\n")
+            append("User utterance: ").append(userUtterance)
+        }
+
         val payload = buildJsonObject {
-            put("model", SecretsProvider.inceptionRouterModel())
-            put("state", buildJsonObject {
-                put("active_screen_package", activePackage.ifBlank { "unknown" })
-                put("recent_history", recentContextSummary.take(PipelineConfig.DECIDE_STATE_MAX_CHARS))
-                put("user_utterance", userUtterance)
-                put("is_followup_without_wakeword", fromFollowUp)
-                if (lastAssistantReply.isNotBlank()) {
-                    put("last_assistant_reply", lastAssistantReply.take(300))
-                }
-                put("assistant_asked_question", assistantAskedQuestion)
-            })
-            put("questions", buildJsonObject {
-                put("action_bundle", buildJsonObject {
+            put("model", SecretsProvider.codivDecideModel())
+            put("input", inputText)
+            put("questions", buildJsonArray {
+                add(buildJsonObject {
                     put("type", "choice")
-                    put(
-                        "instructions",
-                        "Classify the user request into the exact minimal tool bundle needed, or pure_chat if zero phone/memory/web tools are needed."
-                    )
-                    put("criteria", buildJsonObject {
-                        put("pure_chat", "Normal conversation, storytelling, conceptual explanation, jokes, advice, greetings, general knowledge needing no live lookup or phone action")
-                        put("deep_reasoning", "Complex multi-step math derivation, tricky coding architecture, or multi-step reasoning")
-                        put("device_intent_only", "Open app, screen on/off, lock screen, close all background apps, force-stop app, clear app cache, show recents, take screenshot, toggle wifi/mobile data/bluetooth/hotspot/location/airplane/auto-rotate/DND/dark mode/battery saver, set alarm/timer, play music/YouTube, Maps navigation, camera, volume, brightness, flashlight, clipboard write, settings panel, or multi-step shell batch")
-                        put("contacts_and_device", "Call or WhatsApp message a named person, lookup contact, read/create calendar event, set/list/cancel spoken voice reminder")
-                        put("autonomous_automation", "Start/stop/pause/list autonomous background loops, continuous chat-on-behalf until stopped ('chat with X until I say stop', 'auto reply'), recurring interval watches ('check every N minutes'), or scheduled future autonomous actions ('wake up at X and do Y')")
-                        put("screen_automation", "Scroll Instagram/YouTube/Reels, read screen content, tap on-screen buttons, comment on posts, navigate inside an open app UI, retry a screen action, or run UI shell fallback")
-                        put("notification_ops", "Check recent notifications, extract latest OTP or verification code, read incoming WhatsApp/SMS alerts, send inline quick reply to a notification, dismiss notifications")
-                        put("live_info_lookup", "Today's weather, forecast, live news, sports score, stock price, web search, unit/currency conversion, exact math calculation")
-                        put("device_status_check", "Check battery level, CPU temperature/usage, thermal status, hardware/Android info, charging, running background apps, RAM memory usage, storage space, wifi, bluetooth, DND, ringer, current volume, clipboard text, or installed apps")
-                        put("memory_and_session", "Remember, list, edit, or forget personal facts, OR recall, list, summarize, rename, delete, or start a new chat session")
+                    put("name", "action_bundle")
+                    put("instructions", "Classify the user request into the minimal tool bundle needed, or pure_chat if zero phone/memory/web tools are needed.")
+                    put("choices", buildJsonArray {
+                        fun addChoice(v: String, d: String) = add(buildJsonObject { put("value", v); put("description", d) })
+                        addChoice("pure_chat", "Normal conversation, storytelling, conceptual explanation, jokes, advice, greetings, general knowledge needing no live lookup or phone action")
+                        addChoice("deep_reasoning", "Complex multi-step math derivation, tricky coding architecture, or multi-step reasoning")
+                        addChoice("device_intent_only", "Open app, screen on/off, lock screen, close all background apps, force-stop app, clear app cache, show recents, take screenshot, toggle wifi/mobile data/bluetooth/hotspot/location/airplane/auto-rotate/DND/dark mode/battery saver, set alarm/timer, play music/YouTube, Maps navigation, camera, volume, brightness, flashlight, clipboard write, settings panel")
+                        addChoice("contacts_and_device", "Call or WhatsApp message a named person, lookup contact, read/create calendar event, set/list/cancel spoken voice reminder")
+                        addChoice("autonomous_automation", "Start/stop/pause/list autonomous background loops, continuous chat-on-behalf until stopped, recurring interval watches, or scheduled future autonomous actions")
+                        addChoice("screen_automation", "Scroll Instagram/YouTube/Reels, read screen content, tap on-screen buttons, comment on posts, navigate inside an open app UI, retry a screen action, or run UI shell fallback")
+                        addChoice("notification_ops", "Check recent notifications, extract latest OTP or verification code, read incoming WhatsApp/SMS alerts, send inline quick reply to a notification, dismiss notifications")
+                        addChoice("live_info_lookup", "Today's weather, forecast, live news, sports score, stock price, web search, unit/currency conversion, exact math calculation")
+                        addChoice("device_status_check", "Check battery level, CPU temperature/usage, thermal status, hardware/Android info, charging, running background apps, RAM memory usage, storage space, wifi, bluetooth, DND, ringer, current volume, clipboard text, or installed apps")
+                        addChoice("memory_and_session", "Remember, list, edit, or forget personal facts, OR recall, list, summarize, rename, delete, or start a new chat session")
                     })
                 })
-                put("needs_vision", buildJsonObject {
-                    put("type", "noul")
-                    put(
-                        "instructions",
-                        "Does the request require visually understanding an image, video/Reel frame, unlabeled icon, map, or photo on screen?"
-                    )
+                add(buildJsonObject {
+                    put("type", "predicate")
+                    put("name", "needs_vision")
+                    put("instructions", "Does the request require visually understanding an image, video/Reel frame, unlabeled icon, map, or photo on screen?")
                 })
-                put("reasoning_level", buildJsonObject {
+                add(buildJsonObject {
                     put("type", "choice")
-                    put(
-                        "instructions",
-                        "Select reasoning effort: instant for fast chat or simple 1-shot actions, medium for standard UI navigation, shell checks, or vision, high for deep reasoning, complex multi-step planning, or lockscreen/troubleshooting workflows."
-                    )
-                    put("criteria", buildJsonObject {
-                        put("instant", "Pure chat, quick Q&A, greetings, weather/web lookup, memory save/read, simple battery/status check, or simple 1-shot device toggle/volume/brightness/alarm/single app launch")
-                        put("medium", "Standard Android UI automation (observe_screen/ui_act), reading notifications/OTPs, standard shell diagnostics, or screen vision analysis")
-                        put("high", "Deep multi-step reasoning, step-by-step explanations, complex cross-app workflows, debugging/troubleshooting, math/coding derivation, or lockscreen unlock + multi-step task")
+                    put("name", "reasoning_level")
+                    put("instructions", "Select thinking tier: low for fast chat or simple 1-shot actions, medium for standard UI navigation, shell checks, or vision, high for deep reasoning, complex multi-step planning, or lockscreen/troubleshooting workflows.")
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject { put("value", "low"); put("description", "Pure chat, quick Q&A, weather/web lookup, memory save/read, simple battery/status check, or simple 1-shot device toggle/app launch") })
+                        add(buildJsonObject { put("value", "medium"); put("description", "Standard Android UI automation (observe_screen/ui_act), reading notifications/OTPs, standard shell diagnostics, or screen vision analysis") })
+                        add(buildJsonObject { put("value", "high"); put("description", "Deep multi-step reasoning, step-by-step explanations, complex cross-app workflows, debugging/troubleshooting, math/coding derivation, or lockscreen unlock + multi-step task") })
+                    })
+                })
+                add(buildJsonObject {
+                    put("type", "choice")
+                    put("name", "ack_category")
+                    put("instructions", "Choose a quick spoken acknowledgment category while action tools execute, or none for pure_chat.")
+                    put("choices", buildJsonArray {
+                        fun addAck(v: String, d: String) = add(buildJsonObject { put("value", v); put("description", d) })
+                        addAck("none", "Pure chat requiring zero tool execution")
+                        addAck("opening_app", "Opening an app, camera, maps navigation, or media player")
+                        addAck("sending_message", "Sending or replying to a WhatsApp or SMS message")
+                        addAck("placing_call", "Calling a contact or dialing a number")
+                        addAck("setting_alarm", "Setting an alarm, timer, calendar event, or voice reminder")
+                        addAck("checking_screen", "Looking at the screen, scrolling Reels, tapping UI buttons, or checking notifications")
+                        addAck("checking_info", "Fetching weather, web search, battery, or device status")
+                        addAck("updating_setting", "Changing volume, brightness, flashlight, or device settings")
+                        addAck("checking_memory", "Saving, searching, updating, or deleting saved memory facts or past sessions")
                     })
                 })
                 if (fromFollowUp) {
-                    put("addressed_to_assistant", buildJsonObject {
-                        put("type", "noul")
-                        put(
-                            "instructions",
-                            "The voice assistant just finished speaking and is briefly listening without a wake word. Return high ONLY if the speaker is clearly talking directly TO the phone assistant (a follow-up request, phone command, or direct short answer to last_assistant_reply). Strictly ignore ambient background speech, TV/YouTube audio, phone/room chatter, incomplete fragments, or overheard multi-person conversation even if it contains words like no/yes/नहीं/हाँ."
-                        )
+                    add(buildJsonObject {
+                        put("type", "predicate")
+                        put("name", "addressed_to_assistant")
+                        put("instructions", "The voice assistant just finished speaking and is briefly listening without a wake word. True ONLY if the speaker is clearly talking directly TO the phone assistant (a follow-up request, phone command, or direct short answer to last_assistant_reply). Reject ambient background speech, TV/YouTube audio, room chatter, or overheard multi-person talk.")
                     })
-                    put("is_room_chatter_or_third_party", buildJsonObject {
-                        put("type", "noul")
-                        put(
-                            "instructions",
-                            "Is user_utterance likely ambient room chatter, TV/video dialogue, garbled mic noise, or someone talking to another person nearby (for example naming another person or saying 'tell him/her', 'उसको बोलो', side-discussion) rather than talking clearly and intentionally to the phone assistant?"
-                        )
+                    add(buildJsonObject {
+                        put("type", "predicate")
+                        put("name", "is_room_chatter_or_third_party")
+                        put("instructions", "Is user_utterance likely ambient room chatter, TV/video dialogue, garbled mic noise, or someone talking to another person nearby rather than talking clearly and intentionally to the phone assistant?")
                     })
                 }
-                put("ack_category", buildJsonObject {
-                    put("type", "choice")
-                    put("instructions", "Choose a quick spoken acknowledgment category while action tools execute, or none for pure_chat.")
-                    put("criteria", buildJsonObject {
-                        put("none", "Pure chat requiring zero tool execution or instant 1-word chat")
-                        put("opening_app", "Opening an app, camera, maps navigation, or media player")
-                        put("sending_message", "Sending or replying to a WhatsApp or SMS message")
-                        put("placing_call", "Calling a contact or dialing a number")
-                        put("setting_alarm", "Setting an alarm, timer, calendar event, or voice reminder")
-                        put("checking_screen", "Looking at the screen, scrolling Reels, tapping UI buttons, or checking notifications")
-                        put("checking_info", "Fetching weather, web search, battery, or device status")
-                        put("updating_setting", "Changing volume, brightness, flashlight, or device settings")
-                        put("checking_memory", "Saving, searching, updating, or deleting saved memory facts or past sessions")
-                    })
-                })
             })
         }.toString()
 
+        val url = "${SecretsProvider.codivBaseUrl().trimEnd('/')}/decisions"
         try {
             val req = Request.Builder()
                 .url(url)
-                .addHeader("Authorization", "Bearer $apiKey")
+                .addHeader("Authorization", "Bearer $codivKey")
                 .addHeader("Content-Type", "application/json")
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
@@ -316,56 +335,57 @@ class MercuryDecideRouter {
                 val elapsed = System.currentTimeMillis() - t0
                 val body = resp.body.string()
                 if (!resp.isSuccessful) {
-                    Log.w(PipelineConfig.LOG_TAG, "[MercuryDecide] HTTP ${resp.code} in ${elapsed}ms: ${body.take(180)}")
-                    return@withContext buildHeuristicDecision(
-                        userUtterance, fallbackTools, activePackage, elapsed, "decide_http_${resp.code}",
-                        fromFollowUp = fromFollowUp, assistantAskedQuestion = assistantAskedQuestion
+                    Log.w(PipelineConfig.LOG_TAG, "[CodivDecide] HTTP ${resp.code} in ${elapsed}ms: ${body.take(180)}")
+                    return@withContext buildLocalAntigravityDecision(
+                        userUtterance, fallbackTools, activePackage, elapsed, fromFollowUp, assistantAskedQuestion
                     )
                 }
 
-                val root = json.parseToJsonElement(body).jsonObject
-                val answers = root["answers"]?.jsonObject
-                    ?: return@withContext buildHeuristicDecision(
-                        userUtterance, fallbackTools, activePackage, elapsed, "decide_no_answers",
-                        fromFollowUp = fromFollowUp, assistantAskedQuestion = assistantAskedQuestion
+                val answers = parseCodivDecisionAnswers(body)
+                if (answers.isEmpty()) {
+                    return@withContext buildLocalAntigravityDecision(
+                        userUtterance, fallbackTools, activePackage, elapsed, fromFollowUp, assistantAskedQuestion
                     )
+                }
 
                 val addressedScore = if (fromFollowUp) {
-                    answers["addressed_to_assistant"]?.jsonObject?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 1.0
+                    answers["addressed_to_assistant"]?.let { it["probability"]?.jsonPrimitive?.doubleOrNull ?: it["noul"]?.jsonPrimitive?.doubleOrNull } ?: 1.0
                 } else {
                     1.0
                 }
                 val chatterScore = if (fromFollowUp) {
-                    answers["is_room_chatter_or_third_party"]?.jsonObject?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                    answers["is_room_chatter_or_third_party"]?.let { it["probability"]?.jsonPrimitive?.doubleOrNull ?: it["noul"]?.jsonPrimitive?.doubleOrNull } ?: 0.0
                 } else {
                     0.0
                 }
                 if (shouldIgnoreFollowUp(fromFollowUp, addressedScore, assistantAskedQuestion, chatterScore)) {
                     Log.i(
                         PipelineConfig.LOG_TAG,
-                        "[MercuryDecide] ${elapsed}ms -> IGNORE background follow-up (addressed=${"%.2f".format(addressedScore)}, chatter=${"%.2f".format(chatterScore)}): '$userUtterance'"
+                        "[CodivDecide] ${elapsed}ms -> IGNORE background follow-up (addressed=${"%.2f".format(addressedScore)}, chatter=${"%.2f".format(chatterScore)}): '$userUtterance'"
                     )
                     return@withContext RoutingDecision(
-                        target = RouteDecisionTarget.MERCURY_FAST,
+                        target = RouteDecisionTarget.GEMINI_SMART,
                         intentMode = IntentMode.PURE_CHAT,
                         selectedTools = emptySet(),
                         ackCategory = "none",
                         spokenAckText = "",
                         needsVision = false,
-                        reason = "ignored_background_followup(${"%.2f".format(addressedScore)}/${"%.2f".format(chatterScore)})",
+                        reason = "codiv_ignored_followup(${"%.2f".format(addressedScore)}/${"%.2f".format(chatterScore)})",
                         latencyMs = elapsed,
-                        reasoningEffort = "instant",
+                        reasoningEffort = "LOW",
                         shouldIgnore = true,
                         addressedScore = addressedScore,
                         chatterScore = chatterScore
                     )
                 }
 
-                val bundle = answers["action_bundle"]?.jsonObject?.get("choice")?.jsonPrimitive?.content ?: "pure_chat"
-                val needsVisionScore = answers["needs_vision"]?.jsonObject?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                val bundle = answers["action_bundle"]?.get("choice")?.jsonPrimitive?.contentOrNull ?: "pure_chat"
+                val needsVisionScore = answers["needs_vision"]?.let {
+                    it["probability"]?.jsonPrimitive?.doubleOrNull ?: it["noul"]?.jsonPrimitive?.doubleOrNull
+                } ?: 0.0
                 val needsVision = needsVisionScore >= 0.85 || isExplicitVisualQuery(userUtterance)
-                val rawLevel = answers["reasoning_level"]?.jsonObject?.get("choice")?.jsonPrimitive?.content ?: "instant"
-                val rawAck = answers["ack_category"]?.jsonObject?.get("choice")?.jsonPrimitive?.content ?: "none"
+                val rawLevel = answers["reasoning_level"]?.get("choice")?.jsonPrimitive?.contentOrNull ?: "low"
+                val rawAck = answers["ack_category"]?.get("choice")?.jsonPrimitive?.contentOrNull ?: "none"
 
                 val bundleTools = mapBundleToTools(bundle, needsVision, userUtterance)
                 val combinedTools = (bundleTools + fallbackTools)
@@ -380,15 +400,11 @@ class MercuryDecideRouter {
                 )
 
                 val intentMode = if (mergedTools.isNotEmpty() || needsVision) IntentMode.TOOL_ACTION else IntentMode.PURE_CHAT
-                val (target, effort) = resolveTargetAndLevel(
-                    bundle = bundle,
-                    rawLevel = rawLevel,
-                    mergedTools = mergedTools,
-                    needsVision = needsVision,
-                    activePackage = activePackage,
-                    userUtterance = userUtterance
-                )
-
+                val effort = when {
+                    bundle == "deep_reasoning" || rawLevel.equals("high", true) || isComplexOrUnlockQuery(userUtterance) -> "HIGH"
+                    needsVision || bundle == "screen_automation" || rawLevel.equals("medium", true) || "observe_screen" in mergedTools || "ui_act" in mergedTools -> "MEDIUM"
+                    else -> "LOW"
+                }
                 val resolvedAckCat = if (intentMode == IntentMode.PURE_CHAT) {
                     "none"
                 } else if (rawAck == "none") {
@@ -398,30 +414,88 @@ class MercuryDecideRouter {
                 }
 
                 val decision = RoutingDecision(
-                    target = target,
+                    target = RouteDecisionTarget.GEMINI_SMART,
                     intentMode = intentMode,
                     selectedTools = mergedTools,
                     ackCategory = resolvedAckCat,
                     spokenAckText = "",
                     needsVision = needsVision,
-                    reason = "$bundle($effort) tools=${mergedTools.joinToString(",")}",
+                    reason = "codiv:$bundle($effort) tools=${mergedTools.joinToString(",")}",
                     latencyMs = elapsed,
                     reasoningEffort = effort
                 )
                 Log.i(
                     PipelineConfig.LOG_TAG,
-                    "[MercuryDecide] ${elapsed}ms -> mode=$intentMode target=$target effort=$effort tools=${decision.selectedTools} ack='$resolvedAckCat' vision=$needsVision"
+                    "[CodivDecide] ${elapsed}ms -> mode=$intentMode target=GEMINI_SMART effort=$effort tools=${decision.selectedTools} ack='$resolvedAckCat' vision=$needsVision"
                 )
                 return@withContext decision
             }
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - t0
-            Log.w(PipelineConfig.LOG_TAG, "[MercuryDecide] Fallback in ${elapsed}ms: ${e.message}")
-            return@withContext buildHeuristicDecision(
-                userUtterance, fallbackTools, activePackage, elapsed, "decide_timeout_fallback",
-                fromFollowUp = fromFollowUp, assistantAskedQuestion = assistantAskedQuestion
+            Log.w(PipelineConfig.LOG_TAG, "[CodivDecide] Fallback in ${elapsed}ms: ${e.message}")
+            return@withContext buildLocalAntigravityDecision(
+                userUtterance, fallbackTools, activePackage, elapsed, fromFollowUp, assistantAskedQuestion
             )
         }
+    }
+
+    private fun buildLocalAntigravityDecision(
+        userUtterance: String,
+        fallbackTools: List<String>,
+        activePackage: String,
+        elapsedMs: Long,
+        fromFollowUp: Boolean,
+        assistantAskedQuestion: Boolean
+    ): RoutingDecision {
+        val selected = applyActiveAppUiTools(
+            userUtterance = userUtterance,
+            activePackage = activePackage,
+            tools = applyStickyFollowUpTools(userUtterance, fallbackTools.take(6).toSet())
+        )
+        val needsVision = isExplicitVisualQuery(userUtterance)
+        val ignoreOnFallback = shouldIgnoreFollowUpOnFallback(
+            fromFollowUp = fromFollowUp,
+            userUtterance = userUtterance,
+            fallbackTools = selected.toList(),
+            needsVision = needsVision,
+            assistantAskedQuestion = assistantAskedQuestion
+        )
+        if (ignoreOnFallback) {
+            return RoutingDecision(
+                target = RouteDecisionTarget.GEMINI_SMART,
+                intentMode = IntentMode.PURE_CHAT,
+                selectedTools = emptySet(),
+                ackCategory = "none",
+                spokenAckText = "",
+                needsVision = false,
+                reason = "local_ignored_followup",
+                latencyMs = elapsedMs,
+                reasoningEffort = "LOW",
+                shouldIgnore = true
+            )
+        }
+        val mode = if (selected.isNotEmpty() || needsVision) IntentMode.TOOL_ACTION else IntentMode.PURE_CHAT
+        val effort = when {
+            isComplexOrUnlockQuery(userUtterance) -> "HIGH"
+            needsVision || "observe_screen" in selected || "ui_act" in selected -> "MEDIUM"
+            else -> "LOW"
+        }
+        val ackCat = if (mode == IntentMode.TOOL_ACTION) inferAckFromTools(selected, userUtterance) else "none"
+        Log.i(
+            PipelineConfig.LOG_TAG,
+            "[LocalRouter] ${elapsedMs}ms -> mode=$mode target=GEMINI_SMART effort=$effort tools=$selected vision=$needsVision"
+        )
+        return RoutingDecision(
+            target = RouteDecisionTarget.GEMINI_SMART,
+            intentMode = mode,
+            selectedTools = selected,
+            ackCategory = ackCat,
+            spokenAckText = "",
+            needsVision = needsVision,
+            reason = "local_antigravity($effort) tools=${selected.joinToString(",")}",
+            latencyMs = elapsedMs,
+            reasoningEffort = effort
+        )
     }
 
     suspend fun decideMidSpeechInterruption(
@@ -441,7 +515,7 @@ class MercuryDecideRouter {
             )
         }
 
-        val apiKey = SecretsProvider.inceptionApiKey()
+        val apiKey = SecretsProvider.codivApiKey()
         if (apiKey.isBlank()) {
             val heuristicTools = inferKeywordTools(clean)
             val wordCount = clean.split(Regex("\\s+")).count { it.isNotBlank() }
@@ -455,28 +529,21 @@ class MercuryDecideRouter {
             )
         }
 
-        val url = "${SecretsProvider.inceptionBaseUrl().trimEnd('/')}/decisions"
+        val url = "${SecretsProvider.codivBaseUrl().trimEnd('/')}/decisions"
+        val inputText = "Active app: ${activePackage.ifBlank { "unknown" }}\nAssistant currently speaking: ${assistantSpokenText.take(300)}\nUser mid-speech utterance: $clean"
         val payload = buildJsonObject {
-            put("model", SecretsProvider.inceptionRouterModel())
-            put("state", buildJsonObject {
-                put("active_screen_package", activePackage.ifBlank { "unknown" })
-                put("assistant_currently_speaking", assistantSpokenText.take(300))
-                put("user_mid_speech_utterance", clean)
-            })
-            put("questions", buildJsonObject {
-                put("is_actionable_interruption", buildJsonObject {
-                    put("type", "noul")
-                    put(
-                        "instructions",
-                        "The voice assistant is currently speaking aloud. Return high ONLY if user_mid_speech_utterance is a real interruption directed at the assistant: a correction, new command, follow-up question, or request to change/shorten/stop what the assistant is saying."
-                    )
+            put("model", SecretsProvider.codivDecideModel())
+            put("input", inputText)
+            put("questions", buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "predicate")
+                    put("name", "is_actionable_interruption")
+                    put("instructions", "The voice assistant is currently speaking aloud. True ONLY if user_mid_speech_utterance is a real interruption directed at the assistant: a correction, new command, follow-up question, or request to change/shorten/stop what the assistant is saying.")
                 })
-                put("is_backchannel_or_noise", buildJsonObject {
-                    put("type", "noul")
-                    put(
-                        "instructions",
-                        "Is user_mid_speech_utterance just a passive backchannel (hmm, okay, right, achha, haan, yeah), laughter/cough, TV/video dialogue, assistant self-echo, or someone talking to another person in the room?"
-                    )
+                add(buildJsonObject {
+                    put("type", "predicate")
+                    put("name", "is_backchannel_or_noise")
+                    put("instructions", "Is user_mid_speech_utterance just a passive backchannel (hmm, okay, right, achha, haan, yeah), laughter/cough, TV/video dialogue, assistant self-echo, or someone talking to another person in the room?")
                 })
             })
         }.toString()
@@ -493,7 +560,7 @@ class MercuryDecideRouter {
                 val elapsed = System.currentTimeMillis() - t0
                 val body = resp.body.string()
                 if (!resp.isSuccessful) {
-                    Log.w(PipelineConfig.LOG_TAG, "[MercuryDecide:BargeIn] HTTP ${resp.code} in ${elapsed}ms")
+                    Log.w(PipelineConfig.LOG_TAG, "[CodivDecide:BargeIn] HTTP ${resp.code} in ${elapsed}ms")
                     val interrupt = inferKeywordTools(clean).isNotEmpty()
                     return@withContext BargeInDecision(
                         shouldInterrupt = interrupt,
@@ -504,15 +571,16 @@ class MercuryDecideRouter {
                     )
                 }
 
-                val root = json.parseToJsonElement(body).jsonObject
-                val answers = root["answers"]?.jsonObject
-                val actionableScore = answers?.get("is_actionable_interruption")
-                    ?.jsonObject?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 0.0
-                val noiseScore = answers?.get("is_backchannel_or_noise")
-                    ?.jsonObject?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 0.5
+                val answers = parseCodivDecisionAnswers(body)
+                val actionableScore = answers["is_actionable_interruption"]?.let {
+                    it["probability"]?.jsonPrimitive?.doubleOrNull ?: it["noul"]?.jsonPrimitive?.doubleOrNull
+                } ?: 0.0
+                val noiseScore = answers["is_backchannel_or_noise"]?.let {
+                    it["probability"]?.jsonPrimitive?.doubleOrNull ?: it["noul"]?.jsonPrimitive?.doubleOrNull
+                } ?: 0.5
                 val interrupt = shouldInterruptMidSpeech(actionableScore, noiseScore)
                 val reason = "${if (interrupt) "interrupt" else "ignore"}(act=${"%.2f".format(actionableScore)},noise=${"%.2f".format(noiseScore)})"
-                Log.i(PipelineConfig.LOG_TAG, "[MercuryDecide:BargeIn] ${elapsed}ms -> $reason: '$clean'")
+                Log.i(PipelineConfig.LOG_TAG, "[CodivDecide:BargeIn] ${elapsed}ms -> $reason: '$clean'")
                 return@withContext BargeInDecision(
                     shouldInterrupt = interrupt,
                     actionableScore = actionableScore,
@@ -523,7 +591,7 @@ class MercuryDecideRouter {
             }
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - t0
-            Log.w(PipelineConfig.LOG_TAG, "[MercuryDecide:BargeIn] Fallback in ${elapsed}ms: ${e.message}")
+            Log.w(PipelineConfig.LOG_TAG, "[CodivDecide:BargeIn] Fallback in ${elapsed}ms: ${e.message}")
             val interrupt = inferKeywordTools(clean).isNotEmpty()
             return@withContext BargeInDecision(
                 shouldInterrupt = interrupt,

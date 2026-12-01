@@ -117,3 +117,75 @@ class AudioPipeline(context: Context) {
         runCatching { vad.close() }
     }
 }
+
+/**
+ * Anchors the primary speaker's vocal loudness during wake-word / command onset
+ * so quieter background voices or TV audio cannot keep the listening loop open.
+ */
+class ForegroundSpeechGate {
+    @Volatile
+    var anchorRmsDbfs: Double? = null
+        private set
+
+    fun reset() {
+        anchorRmsDbfs = null
+    }
+
+    fun seedFromRmsDbfs(rmsDbfs: Double) {
+        if (rmsDbfs > -80.0) {
+            anchorRmsDbfs = rmsDbfs.coerceIn(-48.0, -6.0)
+        }
+    }
+
+    fun seedFromSamples(samples: ShortArray) {
+        val peak = computePeakFrameRmsDbfs(samples)
+        if (peak > -80.0) seedFromRmsDbfs(peak)
+    }
+
+    fun observeDuringOnset(frame: AudioFrameAnalysis, utteranceDurationMs: Long) {
+        if (utteranceDurationMs > 1200L) return
+        if (!frame.vadSpeech || frame.snrDb < PipelineConfig.FOREGROUND_KEEP_ALIVE_SNR_DB) return
+        val cur = anchorRmsDbfs
+        anchorRmsDbfs = if (cur == null) {
+            frame.rmsDbfs.coerceIn(-48.0, -6.0)
+        } else if (frame.rmsDbfs > cur) {
+            (0.65 * cur + 0.35 * frame.rmsDbfs).coerceIn(-48.0, -6.0)
+        } else {
+            cur
+        }
+    }
+
+    fun isPrimarySpeakerFrame(frame: AudioFrameAnalysis): Boolean {
+        if (!frame.vadSpeech) return false
+        if (frame.snrDb < PipelineConfig.FOREGROUND_KEEP_ALIVE_SNR_DB) return false
+        val anchor = anchorRmsDbfs ?: return true
+        val allowedDrop = if (anchor < PipelineConfig.PROXIMITY_WHISPER_THRESHOLD_DBFS) {
+            PipelineConfig.PROXIMITY_ANCHOR_DROP_DB + PipelineConfig.PROXIMITY_WHISPER_RELAX_DB
+        } else {
+            PipelineConfig.PROXIMITY_ANCHOR_DROP_DB
+        }
+        val minRms = maxOf(PipelineConfig.PROXIMITY_FLOOR_DBFS, anchor - allowedDrop)
+        return frame.rmsDbfs >= minRms
+    }
+
+    companion object {
+        fun computePeakFrameRmsDbfs(samples: ShortArray, frameSize: Int = PipelineConfig.FRAME_SAMPLES): Double {
+            if (samples.isEmpty()) return -96.0
+            var peak = -96.0
+            var i = 0
+            while (i < samples.size) {
+                val end = minOf(i + frameSize, samples.size)
+                var sumSq = 0.0
+                for (j in i until end) {
+                    val v = samples[j].toDouble()
+                    sumSq += v * v
+                }
+                val rmsNorm = sqrt(sumSq / (end - i).coerceAtLeast(1)) / 32768.0
+                val dbfs = if (rmsNorm > 1e-6) 20.0 * log10(rmsNorm) else -96.0
+                if (dbfs > peak) peak = dbfs
+                i = end
+            }
+            return peak
+        }
+    }
+}

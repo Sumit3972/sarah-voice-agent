@@ -18,14 +18,29 @@ object PipelineConfig {
     const val ONSET_CONSECUTIVE_FRAMES = 2 // 64ms fast pickup + 600ms pre-roll ring
     const val BARGE_IN_CONSECUTIVE_FRAMES = 5 // 160ms sustained speech guard against transient noise
     const val LOW_CONFIDENCE_DRIFT_GUARD_MS = 4000L
-    const val MAX_UTTERANCE_MS = 45000L
+    const val MAX_UTTERANCE_MS = 30_000L
+    const val MAX_UTTERANCE_ACTIVE_GROWTH_MS = 60_000L
     const val FOLLOW_UP_WINDOW_MS = 6500L
 
-    // End-of-Turn Dynamic Silence Windows (patient enough for multi-clause / long speech)
-    const val PAUSE_EVAL_TRIGGER_MS = 750L
-    const val T_WAIT_HIGH_CONF_MS = 1350L
-    const val T_WAIT_MID_CONF_MS = 1850L
-    const val T_WAIT_HESITATION_MS = 3200L
+    // Proximity & Foreground Speaker Gating (rejects distant room chatter)
+    const val FOREGROUND_KEEP_ALIVE_SNR_DB = 7.0
+    const val PROXIMITY_ANCHOR_DROP_DB = 9.0
+    const val PROXIMITY_WHISPER_THRESHOLD_DBFS = -36.0
+    const val PROXIMITY_WHISPER_RELAX_DB = 4.0
+    const val PROXIMITY_FLOOR_DBFS = -42.0
+    const val PAUSE_RESUME_CONSECUTIVE_FRAMES = 2 // 64ms snappy foreground speech resume from PAUSE_WAIT
+    const val TRANSCRIPT_STALL_COMMIT_MS = 1300L
+    const val TRANSCRIPT_STALL_HIGH_CONF_COMMIT_MS = 850L
+    const val FLUX_EOT_MIN_FOREGROUND_SILENCE_MS = 250L
+    const val LONG_SPEECH_WORD_THRESHOLD = 7
+    const val LONG_SPEECH_MIN_SILENCE_MS = 1100L
+    const val LONG_SPEECH_PAUSE_BONUS_MS = 500L
+
+    // End-of-Turn Dynamic Silence Windows (snappy on complete utterances, patient on hesitations)
+    const val PAUSE_EVAL_TRIGGER_MS = 450L
+    const val T_WAIT_HIGH_CONF_MS = 650L
+    const val T_WAIT_MID_CONF_MS = 1150L
+    const val T_WAIT_HESITATION_MS = 2200L
 
     // Wake Word ("Sarah")
     const val WAKE_PREFIX_WINDOW_MS = 1800L

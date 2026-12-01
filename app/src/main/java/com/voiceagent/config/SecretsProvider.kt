@@ -25,11 +25,18 @@ object SecretsProvider {
     private const val KEY_LANG = "stt_language_code"
     private const val KEY_DEEPGRAM = "user_deepgram_api_key"
     private const val KEY_INCEPTION = "user_inception_api_key"
+    private const val KEY_CODIV = "user_codiv_api_key"
     private const val KEY_FISH = "user_fish_audio_api_key"
     private const val KEY_ACCOUNTS_JSON = "user_antigravity_accounts_json"
     private const val KEY_DARK_THEME = "ui_dark_theme"
     private const val KEY_DEV_DIAGNOSTICS = "ui_dev_diagnostics"
     private const val KEY_AUTONOMOUS_AUTO_UNLOCK = "autonomous_auto_unlock_enabled"
+    private const val KEY_VOICEPRINT_ENABLED = "voiceprint_lock_enabled"
+    private const val KEY_VOICEPRINT_VECTOR = "voiceprint_embedding_csv"
+    private const val KEY_FLOATING_OVERLAY_ENABLED = "ui_floating_overlay_enabled"
+    private const val KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE = "ui_floating_overlay_auto_hide_idle"
+    private const val KEY_FLOATING_OVERLAY_EDGE_RIGHT = "ui_floating_overlay_edge_right"
+    private const val KEY_FLOATING_OVERLAY_Y_PX = "ui_floating_overlay_y_px"
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -68,6 +75,14 @@ object SecretsProvider {
     fun inceptionBaseUrl(): String = BuildConfig.INCEPTION_BASE_URL.trim().ifBlank { "https://api.inceptionlabs.ai/v1" }
     fun inceptionRouterModel(): String = BuildConfig.INCEPTION_ROUTER_MODEL.trim().ifBlank { "mercury-decide" }
     fun inceptionChatModel(): String = BuildConfig.INCEPTION_CHAT_MODEL.trim().ifBlank { "mercury-3" }
+
+    fun codivApiKey(): String {
+        val userKey = prefs()?.getString(KEY_CODIV, "").orEmpty().trim()
+        return userKey.ifEmpty { BuildConfig.CODIV_API_KEY.trim() }
+    }
+
+    fun codivBaseUrl(): String = BuildConfig.CODIV_BASE_URL.trim().ifBlank { "https://api.codiv.ai/v1" }
+    fun codivDecideModel(): String = BuildConfig.CODIV_DECIDE_MODEL.trim().ifBlank { "openjev-latest" }
 
     fun antigravityClientId(): String = BuildConfig.ANTIGRAVITY_CLIENT_ID.trim()
     fun antigravityClientSecret(): String = BuildConfig.ANTIGRAVITY_CLIENT_SECRET.trim()
@@ -131,6 +146,13 @@ object SecretsProvider {
 
     fun setUserInceptionKey(context: Context, key: String) {
         prefs(context)?.edit()?.putString(KEY_INCEPTION, key.trim())?.apply()
+    }
+
+    fun getUserCodivKey(context: Context): String =
+        prefs(context)?.getString(KEY_CODIV, "").orEmpty()
+
+    fun setUserCodivKey(context: Context, key: String) {
+        prefs(context)?.edit()?.putString(KEY_CODIV, key.trim())?.apply()
     }
 
     fun getUserFishKey(context: Context): String =
@@ -251,6 +273,62 @@ object SecretsProvider {
 
     fun setWakeSensitivity(context: Context, sensitivity: WakeSensitivity) {
         prefs(context)?.edit()?.putString(KEY_WAKE_SENSITIVITY, sensitivity.name)?.apply()
+    }
+
+    fun isVoiceprintEnabled(context: Context): Boolean =
+        prefs(context)?.getBoolean(KEY_VOICEPRINT_ENABLED, false) ?: false
+
+    fun setVoiceprintEnabled(context: Context, enabled: Boolean) {
+        prefs(context)?.edit()?.putBoolean(KEY_VOICEPRINT_ENABLED, enabled)?.apply()
+    }
+
+    fun getVoiceprintVector(context: Context): FloatArray? {
+        val raw = prefs(context)?.getString(KEY_VOICEPRINT_VECTOR, "").orEmpty().trim()
+        if (raw.isEmpty()) return null
+        val parts = raw.split(',')
+        if (parts.isEmpty()) return null
+        val floats = FloatArray(parts.size)
+        for (i in parts.indices) {
+            floats[i] = parts[i].toFloatOrNull() ?: return null
+        }
+        return floats
+    }
+
+    fun setVoiceprintVector(context: Context, vec: FloatArray?) {
+        val editor = prefs(context)?.edit() ?: return
+        if (vec == null || vec.isEmpty()) {
+            editor.remove(KEY_VOICEPRINT_VECTOR).apply()
+        } else {
+            editor.putString(KEY_VOICEPRINT_VECTOR, vec.joinToString(",")).apply()
+        }
+    }
+
+    fun isFloatingOverlayEnabled(context: Context): Boolean =
+        prefs(context)?.getBoolean(KEY_FLOATING_OVERLAY_ENABLED, true) ?: true
+
+    fun setFloatingOverlayEnabled(context: Context, enabled: Boolean) {
+        prefs(context)?.edit()?.putBoolean(KEY_FLOATING_OVERLAY_ENABLED, enabled)?.apply()
+    }
+
+    fun isFloatingOverlayAutoHideIdle(context: Context): Boolean =
+        prefs(context)?.getBoolean(KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE, false) ?: false
+
+    fun setFloatingOverlayAutoHideIdle(context: Context, autoHide: Boolean) {
+        prefs(context)?.edit()?.putBoolean(KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE, autoHide)?.apply()
+    }
+
+    fun isFloatingOverlayRightEdge(context: Context): Boolean =
+        prefs(context)?.getBoolean(KEY_FLOATING_OVERLAY_EDGE_RIGHT, true) ?: true
+
+    fun setFloatingOverlayRightEdge(context: Context, rightEdge: Boolean) {
+        prefs(context)?.edit()?.putBoolean(KEY_FLOATING_OVERLAY_EDGE_RIGHT, rightEdge)?.apply()
+    }
+
+    fun getFloatingOverlayYPx(context: Context): Int =
+        prefs(context)?.getInt(KEY_FLOATING_OVERLAY_Y_PX, -1) ?: -1
+
+    fun setFloatingOverlayYPx(context: Context, yPx: Int) {
+        prefs(context)?.edit()?.putInt(KEY_FLOATING_OVERLAY_Y_PX, yPx)?.apply()
     }
 }
 

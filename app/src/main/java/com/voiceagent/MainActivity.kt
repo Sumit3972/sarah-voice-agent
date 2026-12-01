@@ -37,6 +37,7 @@ import com.voiceagent.shizuku.ShizukuBridge
 import com.voiceagent.tools.ImageAttachmentEncoder
 import com.voiceagent.tools.ReminderScheduler
 import com.voiceagent.ui.CredentialsUiState
+import com.voiceagent.ui.FloatingOverlayCoordinator
 import com.voiceagent.ui.PendingMediaUi
 import com.voiceagent.ui.PermissionSummary
 import com.voiceagent.ui.VoiceAssistantScreen
@@ -55,6 +56,8 @@ class MainActivity : ComponentActivity() {
     private var darkThemeState by mutableStateOf(false)
     private var devDiagnosticsState by mutableStateOf(false)
     private var autoUnlockState by mutableStateOf(false)
+    private var floatingOverlayEnabledState by mutableStateOf(true)
+    private var floatingOverlayAutoHideState by mutableStateOf(false)
     private var pendingMediaState by mutableStateOf<PendingMediaUi?>(null)
     private var pendingCameraUri: Uri? = null
     private var oauthSignInJob: Job? = null
@@ -111,6 +114,9 @@ class MainActivity : ComponentActivity() {
         darkThemeState = SecretsProvider.isDarkTheme(this)
         devDiagnosticsState = SecretsProvider.isDevDiagnosticsEnabled(this)
         autoUnlockState = SecretsProvider.isAutonomousAutoUnlockEnabled(this)
+        floatingOverlayEnabledState = SecretsProvider.isFloatingOverlayEnabled(this)
+        floatingOverlayAutoHideState = SecretsProvider.isFloatingOverlayAutoHideIdle(this)
+        FloatingOverlayCoordinator.init(this)
 
         setContent {
             val snap by runtime.stateMachine.state.collectWhileStarted(runtime.stateMachine.state.value)
@@ -144,6 +150,26 @@ class MainActivity : ComponentActivity() {
                 onDarkThemeChanged = { dark ->
                     darkThemeState = dark
                     SecretsProvider.setDarkTheme(this, dark)
+                    FloatingOverlayCoordinator.setDarkTheme(dark)
+                },
+                floatingOverlayEnabled = floatingOverlayEnabledState,
+                floatingOverlayAutoHideIdle = floatingOverlayAutoHideState,
+                onFloatingOverlayEnabledChanged = { enabled ->
+                    floatingOverlayEnabledState = enabled
+                    FloatingOverlayCoordinator.setOverlayEnabled(this, enabled)
+                    if (enabled && !Settings.canDrawOverlays(this)) {
+                        runCatching {
+                            startActivity(
+                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                        }
+                    }
+                },
+                onFloatingOverlayAutoHideChanged = { autoHide ->
+                    floatingOverlayAutoHideState = autoHide
+                    FloatingOverlayCoordinator.setAutoHideIdle(this, autoHide)
                 },
                 onDevDiagnosticsChanged = { enabled ->
                     devDiagnosticsState = enabled
@@ -226,10 +252,10 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onOpenShizukuApp = { openShizukuApp() },
-                onSaveCredentials = { deepgram, mercury, fish, email, token, lockPin ->
+                onSaveCredentials = { deepgram, codiv, fish, email, token, lockPin ->
                     lifecycleScope.launch(Dispatchers.IO) {
                         SecretsProvider.setUserDeepgramKey(this@MainActivity, deepgram)
-                        SecretsProvider.setUserInceptionKey(this@MainActivity, mercury)
+                        SecretsProvider.setUserCodivKey(this@MainActivity, codiv)
                         SecretsProvider.setUserFishKey(this@MainActivity, fish)
                         SecretsProvider.setUserAntigravityAccount(this@MainActivity, email, token)
                         runtime.oauthPool.reloadAccounts()
@@ -278,6 +304,9 @@ class MainActivity : ComponentActivity() {
                 reminders = reminders,
                 pendingMedia = pendingMediaState,
                 onWakeSensitivityChanged = { runtime.stateMachine.setWakeSensitivity(it) },
+                onToggleVoiceprint = { runtime.stateMachine.setVoiceprintEnabled(it) },
+                onEnrollVoiceprint = { runtime.stateMachine.startVoiceprintEnrollment() },
+                onClearVoiceprint = { runtime.stateMachine.clearVoiceprint() },
                 onPickGallery = {
                     runCatching {
                         pickImageLauncher.launch(
@@ -478,6 +507,16 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onStart() {
+        super.onStart()
+        FloatingOverlayCoordinator.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        FloatingOverlayCoordinator.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         refreshPermissionsAndStart()
@@ -491,8 +530,8 @@ class MainActivity : ComponentActivity() {
         credentialsState = credentialsState.copy(
             deepgramKey = SecretsProvider.getUserDeepgramKey(this),
             deepgramConfigured = SecretsProvider.deepgramApiKey().isNotBlank(),
-            mercuryKey = SecretsProvider.getUserInceptionKey(this),
-            mercuryConfigured = SecretsProvider.inceptionApiKey().isNotEmpty(),
+            codivKey = SecretsProvider.getUserCodivKey(this),
+            codivConfigured = SecretsProvider.codivApiKey().isNotEmpty(),
             fishOverrideKey = SecretsProvider.getUserFishKey(this),
             fishBuiltInActive = SecretsProvider.fishAudioKeys().isNotEmpty(),
             geminiEmail = acc?.email.orEmpty(),

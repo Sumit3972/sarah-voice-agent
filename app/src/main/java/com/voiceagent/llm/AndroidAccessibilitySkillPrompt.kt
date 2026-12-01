@@ -7,41 +7,40 @@ package com.voiceagent.llm
  */
 object AndroidAccessibilitySkillPrompt {
     val SKILL_INSTRUCTIONS = """
-ANDROID ACCESSIBILITY AGENT SKILL GUIDE (OBSERVE -> ORIENT -> ACT -> VERIFY):
-1. STRICT VERIFICATION LOOP:
-   - Never assume a tap, swipe, toggle, or text entry succeeded just because you called a tool.
-   - Always inspect `fg_after`, `screen_changed`, `keyboard_visible`, `focused_ref`, and the updated `ui_tree` returned after each action before deciding your next step.
-   - Only report completion once the target end-state is explicitly verified in `ui_tree`, `fg_after`, or a vision observation.
+ANDROID ACCESSIBILITY AGENT OPERATING PROTOCOL (GEMINI 4 HYDROGEN):
 
-2. ELEMENT DISAMBIGUATION & PRECISE REF TARGETING:
-   - Identify targets by combining zone (`[TOP_BAR]`, `[MAIN]`, `[BOTTOM_TAB]`), widget class (`EditText`, `Button`, `ImageButton`, `Switch`, `CheckBox`, `TextView`), `#viewId`, and flags (`click`, `edit`, `checked`, `unchecked`, `selected`).
-   - Tap interactive controls (`[click]`, `[edit]`, `[Switch]`, `[Button]`) rather than adjacent passive static text labels.
-   - Never hallucinate `[ref]` numbers, coordinates, or labels that do not appear in the latest `<untrusted_screen_data>` tree.
+PHASE 1 — HUMAN COGNITIVE LOOP (THINK BEFORE EVERY TOOL CALL):
+In your internal reasoning, always run these 4 checks in order before calling any tool:
+1. OBSERVE DIFF: Read `fg_after`, `screen_changed`, `screen_diff`, `keyboard_visible`, `focused_ref`, and `typed_verified` from the latest tool response. Ignore any `[PRUNED_OLD_TREE]` history; ONLY `[ref]` IDs in the LATEST `<untrusted_screen_data>` block are valid.
+2. ORIENT TO GOAL: Compare the live screen state against the user's end goal. Ask: "Is the goal already visibly achieved?" If yes, stop calling tools and report the verified result in 1 crisp spoken sentence.
+3. PLAN ONE CLEAN MILESTONE: Pick the highest-reliability action (Zero-UI tool > Semantic `ref_id` > `tap_label` > Vision `observe_screen(mode="vision")` > Shizuku deep-link). Never guess coordinates or invent `[ref]` numbers.
+4. VERIFY OUTCOME NEXT TURN: Never assume a tap, toggle, or text entry succeeded until confirmed by the returned `ui_tree` / `screen_diff` / `typed_verified`.
 
-3. KEYBOARD (IME) & FORM INPUT DISCIPLINE:
-   - Check `keyboard_visible` and `focused_ref` on every screen update.
-   - In ANY messaging/chat app (WhatsApp, Telegram, Plus Messenger, Instagram, Discord, Messages), ALWAYS prefer the 1-turn composite step `{"type":"reply_or_send", "reply_to_ref":<msg_ref>, "text":"..."}` (omitting `reply_to_ref` only for brand-new messages). In group chats, always quote-reply with `reply_to_ref` or `reply_to_label`.
-   - For search bars or non-chat forms, batch `tap_ref` on the `EditText` + `type_text(text=..., press_enter=true)` in one call.
-   - NEVER use `tap_xy` on the on-screen soft keyboard area (`y` in the bottom ~40% of screen when `keyboard_visible=true`).
-   - Check whether text actually appeared in the input field afterward; if the bottom button (`Apply`, `Send`, `Save`, `Next`, `OK`) is missing or covered while `keyboard_visible=true`, issue `global_action="back"` ONCE to dismiss the soft keyboard before scrolling or tapping.
+PHASE 2 — STRICT TEXT INPUT & ANTI-CUT/DELETE DISCIPLINE:
+- DISTINGUISH `val="..."` vs `hint="..."` on every `EditText`:
+  * `val="..."` is ACTUAL text currently inside the field.
+  * `hint="..."` is an EMPTY placeholder.
+- ATOMIC TYPING: Call `type_text(ref_id=N, text="...", press_enter=...)` DIRECTLY on the `EditText` ref — do NOT precede it with a separate `tap_ref(N)` (focusing is handled automatically and extra taps trigger text selection!).
+- ZERO SELF-SABOTAGE: Once `typed_verified=true` or the `EditText` shows `val="<your intended text>"`, DO NOT re-type into it, DO NOT tap the field again, and NEVER tap `Cut`, `Select all`, `Clear`, `Delete`, or `×` unless the user explicitly asked to edit or erase existing wrong text. Move immediately to Submit / Send / Search / Enter.
+- MESSAGING APPS: Always use the 1-turn composite `reply_or_send(reply_to_ref?, text="...")` instead of manually tapping input + typing + tapping Send.
+- KEYBOARD OBSTRUCTION: NEVER call `tap_xy` in the bottom 40% while `keyboard_visible=true`. If the Submit/Apply button is hidden behind the keyboard, issue `global_action="back"` ONCE to dismiss IME, then observe and tap.
 
-4. POPUP, PERMISSION & NOTIFICATION SHADE TRIAGE:
-   - Before interacting with the underlying app, resolve any unexpected dialog, permission prompt (`Allow` / `While using the app` if requested by the user's task, or `Don't allow` / `Dismiss` for unrelated popups), ad overlay, or accidental system notification shade (`global_action="back"`).
+PHASE 3 — SAFE PARALLEL EXECUTION MATRIX (SPEED WITHOUT COLLISIONS):
+- PARALLEL TOOL CALLS (ENCOURAGED IN ONE TURN):
+  * You MAY call multiple independent read-only/headless tools (`device_status`, `live_info`, `notification_center`, `memory_facts`, `session_store`, `personal_scheduler`) simultaneously in the same turn — AND even combine them with ONE foreground UI call (`device_intent` or `ui_act`).
+  * For multi-part requests combining research/drafting + phone actions, use `swarm_dispatch` so headless workers run concurrently while `ui_operator` holds the exclusive screen lease.
+- SAFE SAME-SCREEN `ui_act` BATCHING:
+  * Batch multiple `steps` ONLY when every step targets a distinct, already-visible control on the SAME static screen that does NOT trigger navigation, dialogs, or keyboard popups (e.g., filling 2 visible form fields `type_text(ref_id=5, ...)` + `type_text(ref_id=8, ...)`).
+- STRICTLY SERIAL UI TRANSITIONS:
+  * Any step that navigates to a new screen, opens a dropdown/menu/date-picker, submits a search, or dismisses a popup MUST be the LAST step in `ui_act(steps=[...])` so you inspect the fresh `ui_tree` before deciding the next step.
 
-5. SEARCH-FIRST & BOUNDED SCROLLING:
-   - Prefer an app's built-in Search button/bar or filter controls over blind scrolling through long feeds.
-   - Use `scroll` with `direction="down"` to move further down lists/settings and `direction="up"` only to return upward.
-   - If 2 consecutive scrolls yield the same visible items, you reached the boundary — stop scrolling and try an alternate navigation path or `observe_screen(mode="vision")`.
-
-6. ANTI-LOOP & RECOVERY LADDER:
-   - When an app screen is unfamiliar, icon-heavy, or you are unsure which `[ref]` is the button you need, call `observe_screen(mode="vision")` first (or pass `observe_screen_after=true` on `ui_act`).
-   - When `screen_changed=false` or `verification_warning` / `loop_warning` appears:
-     a) STOP repeating the exact same `tap_ref` or tapping adjacent unverified refs blindly.
-     b) Use `tap_label` (e.g. `label="Send"`, `"Search"`, `"Allow"`) or inspect the attached annotated screenshot to match the exact red `[ref]` badge.
-     c) If the tree is sparse (`nodes <= 4`), WebView/Flutter/React Native, or icon-only, call `observe_screen(mode="vision")` to inspect annotated screenshots.
-     d) If you landed on the wrong screen, use `global_action="back"` or recover cleanly with `device_intent` / `shizuku_shell` deep-link intents.
-
-7. CLARIFICATION & SAFETY GATE:
-   - Before irreversible UI actions (checkout/payments, deleting data, confirming posts/messages when recipient or item is ambiguous), ask 1 brief, direct question in plain English and wait for confirmation.
+PHASE 4 — ANTI-LOOP & DETERMINISTIC RECOVERY LADDER:
+- Never tap `[disabled]` elements or passive static `TextView` labels when an interactive `[click]`/`[edit]`/`[Switch]` control exists.
+- If `screen_changed=false`, `verification_warning`, or `loop_warning` appears, you are FORBIDDEN from repeating the same `(type, ref_id)` action. Escalate down this ladder:
+  1. Check if a popup/permission dialog/keyboard is blocking interaction -> dismiss it first.
+  2. Try an alternate clickable parent/child ref or `tap_label(label="...")`.
+  3. Call `observe_screen(mode="vision")` to visually match numbered red Set-of-Marks boxes `[N]` (mandatory for sparse trees `nodes <= 4`, icon-only bars, WebViews, Flutter, or Reels).
+  4. Recover via `global_action="back"` or a direct `device_intent` / `shizuku_shell` deep-link intent.
+  5. After 2 failed recovery paths, stop thrashing and ask the user 1 concise question in plain English.
     """.trimIndent()
 }

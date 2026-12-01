@@ -110,10 +110,18 @@ internal fun CompanionSettingsScreen(
     onOpenMemory: () -> Unit,
     onWakeCueChanged: (WakeCueMode) -> Unit,
     onWakeSensitivityChanged: (WakeSensitivity) -> Unit,
+    onToggleVoiceprint: (Boolean) -> Unit = {},
+    onEnrollVoiceprint: () -> Unit = {},
+    onClearVoiceprint: () -> Unit = {},
     onLanguageChanged: (String) -> Unit,
     onThemeChanged: (Boolean) -> Unit,
     onDevDiagnosticsChanged: (Boolean) -> Unit,
-    onClearAllMemory: () -> Unit
+    onClearAllMemory: () -> Unit,
+    floatingOverlayEnabled: Boolean = true,
+    floatingOverlayAutoHideIdle: Boolean = false,
+    onFloatingOverlayEnabledChanged: (Boolean) -> Unit = {},
+    onFloatingOverlayAutoHideChanged: (Boolean) -> Unit = {},
+    onRequestOverlayPermission: () -> Unit = {}
 ) {
     var confirmClear by remember { mutableStateOf(false) }
 
@@ -216,6 +224,51 @@ internal fun CompanionSettingsScreen(
                         HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
                         SettingChoiceRow(
                             palette = palette,
+                            title = "Only My Voice Lock",
+                            subtitle = when {
+                                snapshot.voiceprintEnrolling -> "Listening... speak normally for 4 seconds"
+                                snapshot.voiceprintEnrolled -> "Ignores nearby speakers at equal volume (tap to toggle)"
+                                else -> "Optional 4-second voice setup to ignore nearby speakers"
+                            },
+                            pillText = when {
+                                snapshot.voiceprintEnrolling -> "Enrolling..."
+                                snapshot.voiceprintEnabled -> "Active"
+                                snapshot.voiceprintEnrolled -> "Off"
+                                else -> "Enroll (4s)"
+                            },
+                            onClick = {
+                                when {
+                                    snapshot.voiceprintEnrolling -> {}
+                                    !snapshot.voiceprintEnrolled -> onEnrollVoiceprint()
+                                    else -> onToggleVoiceprint(!snapshot.voiceprintEnabled)
+                                }
+                            }
+                        )
+                        if (snapshot.voiceprintEnrolled && !snapshot.voiceprintEnrolling) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Text(
+                                    text = "Re-enroll voice",
+                                    color = palette.sienna,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.clickable { onEnrollVoiceprint() }
+                                )
+                                Text(
+                                    text = "Clear voiceprint",
+                                    color = palette.muted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.clickable { onClearVoiceprint() }
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingChoiceRow(
+                            palette = palette,
                             title = "Wake Sound",
                             subtitle = "Audio cue when Sarah hears her name",
                             pillText = if (snapshot.wakeCueMode == WakeCueMode.CUSTOM_CHIME) "Soft Chime" else "Silent",
@@ -246,6 +299,35 @@ internal fun CompanionSettingsScreen(
                             checked = darkTheme,
                             onCheckedChange = onThemeChanged
                         )
+                        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingSwitchRow(
+                            palette = palette,
+                            title = "Dynamic Island Live Progress",
+                            subtitle = "Show live task progress & controls in a top Dynamic Island",
+                            checked = floatingOverlayEnabled,
+                            onCheckedChange = onFloatingOverlayEnabledChanged
+                        )
+                        if (floatingOverlayEnabled) {
+                            HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            SettingChoiceRow(
+                                palette = palette,
+                                title = "Island Idle Behavior",
+                                subtitle = "Show compact Dynamic Island when idle or only while active",
+                                pillText = if (floatingOverlayAutoHideIdle) "Only while active" else "Always compact",
+                                onClick = { onFloatingOverlayAutoHideChanged(!floatingOverlayAutoHideIdle) }
+                            )
+                            if (!permissions.hasOverlay) {
+                                Text(
+                                    text = "Tap to grant Display Over Other Apps permission",
+                                    color = palette.sienna,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clickable(onClick = onRequestOverlayPermission)
+                                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
                         HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
                         Row(
                             modifier = Modifier
@@ -328,7 +410,7 @@ internal fun CompanionSettingsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("AI Services & Keys", color = palette.ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text(
-                                    credentials.geminiQuotaSummary.ifBlank { "Deepgram, Mercury, Gemini token & Fish voice" },
+                                    credentials.geminiQuotaSummary.ifBlank { "Deepgram, Codiv OpenJev, Gemini & Fish voice" },
                                     color = palette.muted,
                                     fontSize = 12.sp,
                                     maxLines = 1,
@@ -680,7 +762,7 @@ internal fun AiCredentialsScreen(
     palette: SarahPalette,
     credentials: CredentialsUiState,
     onBack: () -> Unit,
-    onSaveCredentials: (deepgram: String, mercury: String, fishOverride: String, email: String, token: String, lockPin: String?) -> Unit,
+    onSaveCredentials: (deepgram: String, codiv: String, fishOverride: String, email: String, token: String, lockPin: String?) -> Unit,
     onImportAccountsJson: () -> Unit,
     onSyncGeminiQuota: () -> Unit,
     onClearLockPin: () -> Unit,
@@ -691,7 +773,7 @@ internal fun AiCredentialsScreen(
     var geminiEmail by remember(credentials.geminiEmail) { mutableStateOf(credentials.geminiEmail) }
     var geminiToken by remember(credentials.geminiRefreshToken) { mutableStateOf(credentials.geminiRefreshToken) }
     var deepgramKey by remember(credentials.deepgramKey) { mutableStateOf(credentials.deepgramKey) }
-    var inceptionKey by remember(credentials.mercuryKey) { mutableStateOf(credentials.mercuryKey) }
+    var codivKey by remember(credentials.codivKey) { mutableStateOf(credentials.codivKey) }
     var fishOverride by remember(credentials.fishOverrideKey) { mutableStateOf(credentials.fishOverrideKey) }
     var lockPin by remember(credentials.lockPinConfigured) { mutableStateOf("") }
     var expandFishOverride by remember { mutableStateOf(false) }
@@ -722,7 +804,7 @@ internal fun AiCredentialsScreen(
                 modifier = Modifier.weight(1f)
             )
             Button(
-                onClick = { onSaveCredentials(deepgramKey, inceptionKey, fishOverride, geminiEmail, geminiToken, lockPin) },
+                onClick = { onSaveCredentials(deepgramKey, codivKey, fishOverride, geminiEmail, geminiToken, lockPin) },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.sienna, contentColor = palette.card),
                 shape = RoundedCornerShape(50)
             ) {
@@ -940,7 +1022,7 @@ internal fun AiCredentialsScreen(
                             }
                             Button(
                                 onClick = {
-                                    onSaveCredentials(deepgramKey, inceptionKey, fishOverride, geminiEmail, geminiToken, lockPin)
+                                    onSaveCredentials(deepgramKey, codivKey, fishOverride, geminiEmail, geminiToken, lockPin)
                                     onSyncGeminiQuota()
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = palette.ink, contentColor = palette.paper),
@@ -997,7 +1079,7 @@ internal fun AiCredentialsScreen(
             }
 
             item {
-                // Mercury / Inception Key
+                // Codiv OpenJev Router Key
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = palette.card,
@@ -1007,21 +1089,21 @@ internal fun AiCredentialsScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Mercury Fast Brain & Decide", color = palette.ink, fontFamily = EditorialSerif, fontSize = 18.sp)
-                                Text("Fast intent routing, room-noise filtering & instant chat", color = palette.muted, fontSize = 12.sp)
+                                Text("Codiv OpenJev Router", color = palette.ink, fontFamily = EditorialSerif, fontSize = 18.sp)
+                                Text("Fast intent routing & decision classification (openjev-latest)", color = palette.muted, fontSize = 12.sp)
                             }
-                            val ready = inceptionKey.isNotBlank() || credentials.mercuryConfigured
+                            val ready = codivKey.isNotBlank() || credentials.codivConfigured
                             StatusPill(
-                                label = if (inceptionKey.isNotBlank()) "Custom ✓" else if (ready) "Ready ✓" else "Required",
+                                label = if (codivKey.isNotBlank()) "Custom ✓" else if (ready) "Ready ✓" else "Required",
                                 fg = if (ready) palette.sage else palette.sienna,
                                 bg = if (ready) palette.sageSoft else palette.siennaSoft
                             )
                         }
                         MaskedSecretField(
                             palette = palette,
-                            label = if (credentials.mercuryConfigured && inceptionKey.isBlank()) "Mercury API Key (Active default — enter to override)" else "Mercury / Inception API Key",
-                            value = inceptionKey,
-                            onValueChange = { inceptionKey = it }
+                            label = if (credentials.codivConfigured && codivKey.isBlank()) "Codiv API Key (Active default — enter to override)" else "Codiv OpenJev API Key",
+                            value = codivKey,
+                            onValueChange = { codivKey = it }
                         )
                     }
                 }

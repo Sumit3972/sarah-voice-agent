@@ -12,6 +12,7 @@ import com.voiceagent.config.WakeCueMode
 import com.voiceagent.notifications.CachedNotification
 import com.voiceagent.notifications.SaraNotificationListenerService
 import com.voiceagent.orchestrator.SarahRuntime
+import com.voiceagent.ui.FloatingOverlayCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -60,6 +61,17 @@ class AdbDebugReceiver : BroadcastReceiver() {
                     "toggle_mute" -> {
                         val nextMuted = runtime.stateMachine.toggleMute()
                         Log.i(PipelineConfig.LOG_TAG, "[ADB_DEBUG] toggle_mute -> muted=$nextMuted")
+                    }
+
+                    "toggle_voiceprint" -> {
+                        val enable = mode.equals("on", true) || mode.equals("true", true)
+                        runtime.stateMachine.setVoiceprintEnabled(enable)
+                        Log.i(PipelineConfig.LOG_TAG, "[ADB_DEBUG] toggle_voiceprint -> $enable")
+                    }
+
+                    "clear_voiceprint" -> {
+                        runtime.stateMachine.clearVoiceprint()
+                        Log.i(PipelineConfig.LOG_TAG, "[ADB_DEBUG] clear_voiceprint done")
                     }
 
                     "say" -> {
@@ -225,6 +237,30 @@ class AdbDebugReceiver : BroadcastReceiver() {
                         val enabled = mode.equals("on", true) || mode.equals("true", true) || text.equals("on", true) || text.equals("true", true)
                         SecretsProvider.setAutonomousAutoUnlockEnabled(context, enabled)
                         Log.i(PipelineConfig.LOG_TAG, "[ADB_AUTONOMOUS] set_auto_unlock -> $enabled")
+                    }
+
+                    "toggle_overlay" -> {
+                        when (mode.lowercase()) {
+                            "off", "false" -> FloatingOverlayCoordinator.setOverlayEnabled(context, false)
+                            "auto_hide" -> {
+                                FloatingOverlayCoordinator.setOverlayEnabled(context, true)
+                                FloatingOverlayCoordinator.setAutoHideIdle(context, true)
+                            }
+                            "always" -> {
+                                FloatingOverlayCoordinator.setOverlayEnabled(context, true)
+                                FloatingOverlayCoordinator.setAutoHideIdle(context, false)
+                            }
+                            "restore" -> FloatingOverlayCoordinator.restoreIfDismissed()
+                            else -> {
+                                VoiceCaptureForegroundService.start(context)
+                                FloatingOverlayCoordinator.setOverlayEnabled(context, true)
+                                FloatingOverlayCoordinator.restoreIfDismissed()
+                            }
+                        }
+                        Log.i(
+                            PipelineConfig.LOG_TAG,
+                            "[ADB_OVERLAY] mode=$mode enabled=${FloatingOverlayCoordinator.overlayEnabled.value} autoHide=${FloatingOverlayCoordinator.autoHideIdle.value} inFg=${FloatingOverlayCoordinator.appInForeground.value}"
+                        )
                     }
                 }
             } catch (e: Exception) {

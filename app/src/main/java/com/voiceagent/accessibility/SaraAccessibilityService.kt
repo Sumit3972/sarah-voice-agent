@@ -19,9 +19,17 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.voiceagent.audio.VoiceCaptureForegroundService
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.shizuku.ShizukuBridge
+import com.voiceagent.ui.FloatingOverlayCoordinator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+
+data class TypeIntoResult(
+    val ok: Boolean,
+    val reason: String,
+    val verified: Boolean = false,
+    val fieldValueAfter: String = ""
+)
 
 class SaraAccessibilityService : AccessibilityService() {
 
@@ -152,8 +160,13 @@ class SaraAccessibilityService : AccessibilityService() {
         val safeX = x.coerceIn(12, (dm.widthPixels - 12).coerceAtLeast(32)).toFloat()
         val safeY = y.coerceIn(32, (dm.heightPixels - 20).coerceAtLeast(100)).toFloat()
 
-        val path = Path().apply { moveTo(safeX, safeY) }
         val duration = if (longPress) 580L else 60L
+        FloatingOverlayCoordinator.hideBrieflyIfOverlapping(
+            x = safeX.toInt(),
+            y = safeY.toInt(),
+            durationMs = duration + 180L
+        )
+        val path = Path().apply { moveTo(safeX, safeY) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val ok = dispatchGestureSuspend(gesture)
@@ -170,6 +183,11 @@ class SaraAccessibilityService : AccessibilityService() {
         val sx2 = x2.coerceIn(16, (dm.widthPixels - 16).coerceAtLeast(32)).toFloat()
         val sy2 = y2.coerceIn(48, (dm.heightPixels - 96).coerceAtLeast(96)).toFloat()
 
+        FloatingOverlayCoordinator.hideBrieflyIfOverlapping(
+            x = sx1.toInt(),
+            y = sy1.toInt(),
+            durationMs = durationMs + 160L
+        )
         val path = Path().apply {
             moveTo(sx1, sy1)
             lineTo(sx2, sy2)
@@ -310,22 +328,41 @@ class SaraAccessibilityService : AccessibilityService() {
         return gestureOk
     }
 
-    suspend fun typeIntoRef(ref: UiNodeRef?, text: String, pressEnter: Boolean = false): Pair<Boolean, String> {
-        val targetNode = if (ref != null) {
+    suspend fun typeIntoRef(
+        ref: UiNodeRef?,
+        text: String,
+        pressEnter: Boolean = false,
+        clearFirst: Boolean = false
+    ): TypeIntoResult {
+        var targetNode = if (ref != null) {
             findLiveNodeMatching(ref)
         } else {
             findFocusedOrEditableNode()
         }
         if (targetNode == null) {
-            return false to "No editable field found on current screen"
+            return TypeIntoResult(false, "No editable field found on current screen")
         }
         if (targetNode.isPassword) {
-            return false to "Blocked: cannot type into password fields"
+            return TypeIntoResult(false, "Blocked: cannot type into password fields")
         }
-        targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        if (ref != null) {
-            tapXy(ref.cx, ref.cy, longPress = false)
-            delay(120L)
+        // Single-focus discipline: never blindly tap an already-focused EditText (prevents Cut/Copy selection menu)
+        if (!targetNode.isFocused) {
+            val focused = targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (!focused) {
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            delay(70L)
+            if (ref != null) {
+                targetNode = findLiveNodeMatching(ref) ?: targetNode
+            }
+        }
+
+        if (clearFirst) {
+            val clearBundle = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearBundle)
+            delay(40L)
         }
 
         val bundle = Bundle().apply {
@@ -338,12 +375,27 @@ class SaraAccessibilityService : AccessibilityService() {
             cm.setPrimaryClip(ClipData.newPlainText("sara_input", text))
             ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }
+
+        delay(100L)
+        runCatching { targetNode.refresh() }
+        var actualAfter = targetNode.text?.toString().orEmpty()
+        if (actualAfter.isBlank() && ref != null) {
+            actualAfter = findLiveNodeMatching(ref)?.text?.toString()
+                ?: findFocusedOrEditableNode()?.text?.toString().orEmpty()
+        }
+        val verified = ok && (actualAfter == text || (text.isNotEmpty() && actualAfter.contains(text)))
+
         if (ok && pressEnter && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         } else if (ok && pressEnter && ShizukuBridge.isPermissionGranted()) {
             ShizukuBridge.inputKeyEvent(KeyEvent.KEYCODE_ENTER)
         }
-        return ok to if (ok) "typed" else "ACTION_SET_TEXT and ACTION_PASTE failed"
+        return TypeIntoResult(
+            ok = ok,
+            reason = if (ok) "typed" else "ACTION_SET_TEXT and ACTION_PASTE failed",
+            verified = verified,
+            fieldValueAfter = actualAfter
+        )
     }
 
     /**
@@ -462,20 +514,77 @@ class SaraAccessibilityService : AccessibilityService() {
     }
 
     private fun findLiveNodeMatching(ref: UiNodeRef): AccessibilityNodeInfo? {
-        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        fun collectWithDepth(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 34 || candidates.size >= 600) return
+            candidates += node to depth
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { collectWithDepth(it, depth + 1) }
+            }
+        }
         for (w in windows ?: emptyList()) {
-            w.root?.let { collectAll(it, candidates, 0) }
+            w.root?.let { collectWithDepth(it, 0) }
         }
         if (candidates.isEmpty()) {
-            rootInActiveWindow?.let { collectAll(it, candidates, 0) }
+            rootInActiveWindow?.let { collectWithDepth(it, 0) }
         }
+
         val targetRect = android.graphics.Rect()
-        return candidates.firstOrNull { node ->
-            if (!node.isVisibleToUser) return@firstOrNull false
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 29
+
+        for ((node, depth) in candidates) {
+            if (!node.isVisibleToUser) continue
             node.getBoundsInScreen(targetRect)
-            kotlin.math.abs(targetRect.centerX() - ref.cx) <= 12 &&
-                kotlin.math.abs(targetRect.centerY() - ref.cy) <= 12
+            var score = 0
+            val vid = node.viewIdResourceName?.substringAfter(":id/", node.viewIdResourceName ?: "").orEmpty()
+            if (ref.viewId.isNotBlank() && vid.equals(ref.viewId, ignoreCase = true)) {
+                score += 50
+            }
+            val cls = node.className?.toString()?.substringAfterLast('.').orEmpty()
+            if (ref.className.isNotBlank() && cls.equals(ref.className, ignoreCase = true)) {
+                score += 30
+            }
+            if (ref.editable) {
+                score += if (node.isEditable) 25 else -35
+            }
+            if (ref.clickable && node.isClickable) {
+                score += 15
+            }
+            val nodeText = node.text?.toString()?.trim().orEmpty()
+            val nodeDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (ref.label.isNotBlank()) {
+                if (nodeText.equals(ref.label, ignoreCase = true) || nodeDesc.equals(ref.label, ignoreCase = true)) {
+                    score += 20
+                } else if (nodeText.contains(ref.label, ignoreCase = true) || nodeDesc.contains(ref.label, ignoreCase = true)) {
+                    score += 10
+                }
+            }
+
+            val interL = maxOf(targetRect.left, ref.bounds.left)
+            val interT = maxOf(targetRect.top, ref.bounds.top)
+            val interR = minOf(targetRect.right, ref.bounds.right)
+            val interB = minOf(targetRect.bottom, ref.bounds.bottom)
+            val interArea = maxOf(0, interR - interL).toLong() * maxOf(0, interB - interT).toLong()
+            val unionArea = (targetRect.width().toLong() * targetRect.height().toLong() +
+                ref.bounds.width().toLong() * ref.bounds.height().toLong() - interArea).coerceAtLeast(1L)
+            val iou = interArea.toDouble() / unionArea.toDouble()
+            val dx = kotlin.math.abs(targetRect.centerX() - ref.cx)
+            val dy = kotlin.math.abs(targetRect.centerY() - ref.cy)
+            if (iou >= 0.70) {
+                score += 25
+            } else if (dx <= 16 && dy <= 16) {
+                score += 15
+            }
+
+            // Tie-breaker: prefer deeper leaf widgets over outer FrameLayout/LinearLayout wrappers
+            val totalScore = score + minOf(depth, 10)
+            if (score >= 30 && totalScore > bestScore) {
+                bestScore = totalScore
+                bestNode = node
+            }
         }
+        return bestNode
     }
 
     private fun findFocusedOrEditableNode(): AccessibilityNodeInfo? {
@@ -486,7 +595,7 @@ class SaraAccessibilityService : AccessibilityService() {
     }
 
     private fun collectAll(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
-        if (depth > 30 || out.size >= 250) return
+        if (depth > 34 || out.size >= 600) return
         out += node
         for (i in 0 until node.childCount) {
             node.getChild(i)?.let { collectAll(it, out, depth + 1) }

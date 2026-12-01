@@ -318,11 +318,11 @@ class SaraToolRegistry(
 
     private fun uiActOpenAi() = openAiTool(
         name = "ui_act",
-        description = "Execute single or batched UI steps on screen: reply_or_send (1-turn quote-reply/type/send macro), tap_ref, tap_label, tap_xy, long_press_ref, type_text, scroll, swipe, global_action (back|home|recents|notifications), wait_settle.",
+        description = "Execute single or batched UI steps on screen: reply_or_send (1-turn quote-reply/type/send macro), tap_ref, tap_label, tap_xy, long_press_ref, type_text (auto-focuses EditText without needing preceding tap_ref), scroll, swipe, global_action (back|home|recents|notifications), wait_settle.",
         properties = buildJsonObject {
             put("steps", buildJsonObject {
                 put("type", "array")
-                put("description", "Ordered steps array of objects with type, ref_id?, reply_to_ref?, reply_to_label?, input_ref?, send_ref?, label?, text?, direction?, action?, x?, y?, press_enter?")
+                put("description", "Ordered steps array of objects with type, ref_id?, reply_to_ref?, reply_to_label?, input_ref?, send_ref?, label?, text?, clear_first?, direction?, action?, x?, y?, press_enter?")
                 put("items", buildJsonObject {
                     put("type", "object")
                     put("properties", buildJsonObject {
@@ -330,10 +330,11 @@ class SaraToolRegistry(
                         put("ref_id", prop("integer", "Node [N] from observe_screen"))
                         put("reply_to_ref", prop("integer", "Message node [N] to quote-reply to before typing in reply_or_send"))
                         put("reply_to_label", prop("string", "Message text/sender snippet to quote-reply to when reply_to_ref omitted"))
-                        put("input_ref", prop("integer", "Optional input EditText node [N] for reply_or_send"))
+                        put("input_ref", prop("integer", "Optional input box [N] for reply_or_send"))
                         put("send_ref", prop("integer", "Optional Send button node [N] for reply_or_send"))
                         put("label", prop("string", "Element label text"))
                         put("text", prop("string", "Text to type"))
+                        put("clear_first", prop("boolean", "Set true only when explicitly clearing old text before typing"))
                         put("direction", prop("string", "up|down|left|right"))
                         put("action", prop("string", "back|home|recents|notifications"))
                         put("x", prop("integer", "Screen X coordinate"))
@@ -421,7 +422,7 @@ class SaraToolRegistry(
 
     private fun uiActGemini(): JsonObject = buildJsonObject {
         put("name", "ui_act")
-        put("description", "Execute single or batched UI steps on screen: reply_or_send, tap_ref, tap_label, tap_xy, long_press_ref, type_text, scroll, swipe, global_action, wait_settle.")
+        put("description", "Execute single or batched UI steps on screen: reply_or_send, tap_ref, tap_label, tap_xy, long_press_ref, type_text (auto-focuses EditText without needing preceding tap_ref), scroll, swipe, global_action, wait_settle.")
         put("parameters", buildJsonObject {
             put("type", "OBJECT")
             put("properties", buildJsonObject {
@@ -439,6 +440,7 @@ class SaraToolRegistry(
                             put("send_ref", prop("INTEGER", "Optional Send button [N]"))
                             put("label", prop("STRING", "Target label"))
                             put("text", prop("STRING", "Text to type"))
+                            put("clear_first", prop("BOOLEAN", "Set true only when explicitly clearing old text before typing"))
                             put("direction", prop("STRING", "up|down|left|right"))
                             put("action", prop("STRING", "back|home|recents|notifications"))
                             put("x", prop("INTEGER", "X coord"))

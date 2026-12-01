@@ -32,3 +32,5 @@ __pycache__/
 *.pyc
 *.mpeg
 sarah_wakeword_*_backup.zip
+hs_err_pid*.log
+replay_pid*.log

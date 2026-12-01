@@ -8,6 +8,7 @@ import com.voiceagent.config.asObjOrNull
 import com.voiceagent.config.asStrOrNull
 import com.voiceagent.debug.ToolTraceLogger
 import com.voiceagent.memory.AssembledLlmContext
+import com.voiceagent.orchestrator.VoiceCommandFilters
 import com.voiceagent.tools.SaraToolRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -49,6 +51,99 @@ class AntigravityCodeAssistProvider(
             "session_store",
             "personal_scheduler"
         )
+
+        /**
+         * Prunes stale ui_tree strings and old inlineData screenshots from earlier rounds so
+         * Gemini 4 Hydrogen always sees a single authoritative [1]..[N] numbering scheme.
+         */
+        internal fun pruneStaleUiTrees(contents: MutableList<JsonObject>) {
+            val userTurnIndicesWithUi = mutableListOf<Int>()
+            val userTurnIndicesWithImages = mutableListOf<Int>()
+            for ((idx, msg) in contents.withIndex()) {
+                if (msg["role"].asStrOrNull() != "user") continue
+                val parts = msg["parts"].asArrOrNull() ?: continue
+                var hasUiTree = false
+                var hasImage = false
+                for (p in parts) {
+                    val pObj = p.asObjOrNull() ?: continue
+                    val fnResp = pObj["functionResponse"]?.asObjOrNull()
+                    val fnName = fnResp?.get("name").asStrOrNull()
+                    if (fnResp != null && (fnName == "observe_screen" || fnName == "ui_act")) {
+                        val respObj = fnResp["response"]?.asObjOrNull()
+                        if (respObj != null && respObj.containsKey("ui_tree")) {
+                            hasUiTree = true
+                        }
+                    }
+                    if (pObj.containsKey("inlineData")) {
+                        hasImage = true
+                    }
+                }
+                if (hasUiTree) userTurnIndicesWithUi += idx
+                if (hasImage) userTurnIndicesWithImages += idx
+            }
+
+            val latestUiIdx = userTurnIndicesWithUi.lastOrNull()
+            val latestImageIdx = userTurnIndicesWithImages.lastOrNull()
+            val uiSet = userTurnIndicesWithUi.toSet()
+            val indicesToPrune = (userTurnIndicesWithUi.filter { it != latestUiIdx } +
+                userTurnIndicesWithImages.filter { it != latestImageIdx }).toSet()
+
+            for (idx in indicesToPrune) {
+                val msg = contents[idx]
+                val parts = msg["parts"].asArrOrNull() ?: continue
+                val pruneImageHere = idx != latestImageIdx || (latestUiIdx != null && idx in uiSet && idx < latestUiIdx)
+                val newParts = buildJsonArray {
+                    for (p in parts) {
+                        val pObj = p.asObjOrNull()
+                        if (pObj == null) {
+                            add(p)
+                            continue
+                        }
+                        if (pObj.containsKey("inlineData") && pruneImageHere) {
+                            continue
+                        }
+                        val fnResp = pObj["functionResponse"]?.asObjOrNull()
+                        val fnName = fnResp?.get("name").asStrOrNull()
+                        if (fnResp != null && idx != latestUiIdx && (fnName == "observe_screen" || fnName == "ui_act")) {
+                            val respObj = fnResp["response"]?.asObjOrNull()
+                            if (respObj != null && respObj.containsKey("ui_tree")) {
+                                val pkg = respObj["package_name"].asStrOrNull()
+                                    ?: respObj["fg_after"].asStrOrNull()
+                                    ?: "unknown"
+                                val prunedResp = buildJsonObject {
+                                    for ((k, v) in respObj) {
+                                        if (k == "ui_tree") {
+                                            put("ui_tree", "[PRUNED_OLD_TREE pkg=$pkg]")
+                                        } else {
+                                            put(k, v)
+                                        }
+                                    }
+                                }
+                                add(buildJsonObject {
+                                    for ((k, v) in pObj) {
+                                        if (k == "functionResponse") {
+                                            put("functionResponse", buildJsonObject {
+                                                for ((fk, fv) in fnResp) {
+                                                    if (fk == "response") put("response", prunedResp) else put(fk, fv)
+                                                }
+                                            })
+                                        } else {
+                                            put(k, v)
+                                        }
+                                    }
+                                })
+                                continue
+                            }
+                        }
+                        add(pObj)
+                    }
+                }
+                contents[idx] = buildJsonObject {
+                    put("role", "user")
+                    put("parts", newParts)
+                }
+            }
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -86,8 +181,6 @@ class AntigravityCodeAssistProvider(
 
     private val modelHierarchy = listOf(
         OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
-        OAuthAccountPool.MODEL_GEMINI_38_FLASH_HIGH,
-        OAuthAccountPool.MODEL_GEMINI_38_FLASH_MEDIUM,
         OAuthAccountPool.MODEL_CLAUDE_SONNET,
         OAuthAccountPool.MODEL_CLAUDE_OPUS
     )
@@ -179,6 +272,9 @@ class AntigravityCodeAssistProvider(
                     var consecutiveNoChangeUiRounds = 0
                     for (round in 0 until PipelineConfig.MAX_TOOL_ROUNDS) {
                         currentCoroutineContext().ensureActive()
+                        if (round >= 2) {
+                            pruneStaleUiTrees(workingContents)
+                        }
                         val roundResult = executeSseRound(
                             token = token,
                             projectId = projectId,
@@ -305,12 +401,12 @@ class AntigravityCodeAssistProvider(
                         } else {
                             consecutiveNoChangeUiRounds = 0
                         }
-                        if (consecutiveNoChangeUiRounds >= 3) {
+                        if (consecutiveNoChangeUiRounds >= 2) {
                             consecutiveNoChangeUiRounds = 0
                             respParts += buildJsonObject {
                                 put(
                                     "text",
-                                    "STAGNATION DETECTED: The last 3 UI actions did not change the screen. Do NOT repeat the same tap. Try observe_screen(mode=\"vision\"), global_action=\"back\", an alternate clickable ref, or ask the user briefly."
+                                    "STAGNATION DETECTED: The last 2 UI actions did not change the screen. Do NOT repeat the same tap. Try observe_screen(mode=\"vision\"), global_action=\"back\", tap_label, or ask the user briefly."
                                 )
                             }
                         }
@@ -404,11 +500,15 @@ class AntigravityCodeAssistProvider(
         throw lastError ?: IllegalStateException("All Antigravity accounts and models failed")
     }.flowOn(Dispatchers.IO)
 
-    suspend fun quickComplete(systemPrompt: String, userPrompt: String): String? = withContext(Dispatchers.IO) {
+    suspend fun quickComplete(
+        systemPrompt: String,
+        userPrompt: String,
+        thinkingLevel: String = "LOW"
+    ): String? = withContext(Dispatchers.IO) {
         val accounts = pool.getOrderedAccounts("gemini")
         val quickModels = listOf(
-            OAuthAccountPool.MODEL_GEMINI_38_FLASH_LOW,
-            OAuthAccountPool.MODEL_GEMINI_38_FLASH_MEDIUM
+            OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
+            OAuthAccountPool.MODEL_CLAUDE_SONNET
         )
         for (acc in accounts.take(2)) {
             val token = runCatching { pool.getAccessToken(acc) }.getOrNull() ?: continue
@@ -430,6 +530,9 @@ class AntigravityCodeAssistProvider(
                         contents = contents,
                         tools = null,
                         forceToolCall = false,
+                        thinkingLevel = thinkingLevel,
+                        trackActiveCall = false,
+                        callTag = "quick",
                         onDelta = { out.append(it) }
                     )
                 }.isSuccess
@@ -437,6 +540,52 @@ class AntigravityCodeAssistProvider(
             }
         }
         null
+    }
+
+    suspend fun generateDynamicAck(userUtterance: String, activePackage: String): String? = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(1800L) {
+            quickComplete(
+                systemPrompt = "Output ONLY one fresh, varied, natural 3-to-6 word spoken progress cue STRICTLY in English while Sarah runs a phone task for the user. Tailor it specifically to what the user asked and the active app. Never repeat stock clichés like 'Checking your screen now'. NEVER say the task is already finished ('Done', 'Closed', 'Opened'). Pure spoken English prose only.",
+                userPrompt = "Active app: ${activePackage.ifBlank { "Home" }}\nUser request: $userUtterance",
+                thinkingLevel = "LOW"
+            )?.trim()?.take(90)?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    suspend fun decideMidSpeechInterruption(
+        heardText: String,
+        assistantSpokenText: String,
+        activePackage: String = ""
+    ): BargeInDecision = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
+        val clean = heardText.trim()
+        if (clean.isBlank() || VoiceCommandFilters.isLowValueFollowUpNoise(clean, assistantAskedQuestion = false)) {
+            return@withContext BargeInDecision(
+                shouldInterrupt = false,
+                actionableScore = 0.0,
+                noiseScore = 1.0,
+                reason = "local_filler_noise",
+                latencyMs = System.currentTimeMillis() - t0
+            )
+        }
+
+        val reply = withTimeoutOrNull(1400L) {
+            quickComplete(
+                systemPrompt = "The voice assistant is speaking aloud. Reply with ONLY one word: INTERRUPT if the user's utterance is a real command, question, or correction directed at the assistant, or IGNORE if it is passive backchannel (hmm, okay, yeah), TV dialogue, self-echo, or room chatter.",
+                userPrompt = "Active app: ${activePackage.ifBlank { "unknown" }}\nAssistant speaking: ${assistantSpokenText.take(240)}\nHeard utterance: $clean",
+                thinkingLevel = "LOW"
+            )
+        }?.trim().orEmpty()
+
+        val elapsed = System.currentTimeMillis() - t0
+        val shouldInterrupt = reply.contains("INTERRUPT", ignoreCase = true)
+        BargeInDecision(
+            shouldInterrupt = shouldInterrupt,
+            actionableScore = if (shouldInterrupt) 0.85 else 0.15,
+            noiseScore = if (shouldInterrupt) 0.10 else 0.85,
+            reason = if (reply.isBlank()) "gemini_low_timeout" else "gemini_low:$reply",
+            latencyMs = elapsed
+        )
     }
 
     suspend fun describeScreenImage(
@@ -447,8 +596,7 @@ class AntigravityCodeAssistProvider(
         val accounts = pool.getOrderedAccounts("gemini")
         val visionModels = listOf(
             OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
-            OAuthAccountPool.MODEL_GEMINI_38_FLASH_HIGH,
-            OAuthAccountPool.MODEL_GEMINI_38_FLASH_MEDIUM
+            OAuthAccountPool.MODEL_CLAUDE_SONNET
         )
         for (acc in accounts.take(3)) {
             val token = runCatching { pool.getAccessToken(acc) }.getOrNull() ?: continue
@@ -554,7 +702,7 @@ class AntigravityCodeAssistProvider(
                     }
                 }
                 put("generationConfig", buildJsonObject {
-                    put("temperature", 0.5)
+                    put("temperature", if (tools != null && tools.isNotEmpty()) 0.15 else 0.5)
                     val maxOutTokens = when (normalizedHydrogenLevel) {
                         "HIGH" -> 16384
                         "MEDIUM" -> 8192

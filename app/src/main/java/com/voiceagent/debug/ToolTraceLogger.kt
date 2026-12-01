@@ -63,6 +63,33 @@ object ToolTraceLogger {
         Log.i(PipelineConfig.LOG_TAG, "[TOOL_TRACE] $jsonLine")
     }
 
+    fun recordTurnLatency(
+        sessionId: String = currentSessionId,
+        decideMs: Long,
+        ttftMs: Long,
+        ttsFirstAudioMs: Long,
+        totalMs: Long,
+        executedToolsCount: Int,
+        modelUsed: String
+    ) {
+        val jsonLine = buildJsonObject {
+            put("ts", timeFmt.format(Date()))
+            put("type", "LATENCY")
+            put("session", sessionId)
+            put("decide_ms", decideMs)
+            put("ttft_ms", ttftMs)
+            put("tts_first_ms", ttsFirstAudioMs)
+            put("total_ms", totalMs)
+            put("tools_exec", executedToolsCount)
+            put("model", modelUsed)
+        }.toString()
+        appendLine(jsonLine)
+        Log.i(
+            PipelineConfig.LOG_TAG,
+            "[LATENCY_TRACE] Decide=${decideMs}ms | TTFT=${ttftMs}ms | TTS=${ttsFirstAudioMs}ms | Total=${totalMs}ms | tools=$executedToolsCount | $modelUsed"
+        )
+    }
+
     private fun redactSensitiveArgs(raw: String): String {
         return raw
             .replace(Regex("\"pin\"\\s*:\\s*\"[^\"]*\"", RegexOption.IGNORE_CASE), "\"pin\":\"***\"")

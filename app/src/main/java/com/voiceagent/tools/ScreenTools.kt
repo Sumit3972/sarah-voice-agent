@@ -5,6 +5,8 @@ import com.voiceagent.accessibility.AppShortcutStore
 import com.voiceagent.accessibility.IdleWaiter
 import com.voiceagent.accessibility.SaraAccessibilityService
 import com.voiceagent.accessibility.ScreenJournal
+import com.voiceagent.accessibility.TreeCompressor
+import com.voiceagent.accessibility.TypeIntoResult
 import com.voiceagent.accessibility.UiNodeRef
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.asArrOrNull
@@ -148,6 +150,19 @@ class ScreenTools(
         val initialSnap = svc.lastSnapshot ?: svc.observeTree()
         val fgBefore = initialSnap.packageName
         val treeBefore = initialSnap.treeText
+        val kbBefore = initialSnap.keyboardVisible
+
+        // Pre-resolve every batch target against initialSnap so mid-batch screen refreshes never shuffle [ref] IDs
+        val preResolvedTargets: List<UiNodeRef?> = steps.map { step ->
+            val refId = step["ref_id"].asIntOrNull()
+            val labelQuery = step["label"].asStrOrNull()?.trim().orEmpty()
+            when {
+                refId != null -> initialSnap.nodes.firstOrNull { it.refId == refId }
+                    ?: if (labelQuery.isNotBlank()) findNodeByQuery(initialSnap.nodes, labelQuery) else null
+                labelQuery.isNotBlank() -> findNodeByQuery(initialSnap.nodes, labelQuery)
+                else -> null
+            }
+        }
 
         if (!expectedPkg.isNullOrBlank()) {
             val livePkg = svc.currentPackageName()
@@ -169,6 +184,10 @@ class ScreenTools(
         var completedCount = 0
         var anyNonWaitStep = false
         var lastStepWasWaitSettle = false
+        var lastTypeResult: TypeIntoResult? = null
+        var batchStoppedEarly = false
+        var batchStopReason = ""
+
         for ((idx, step) in steps.withIndex()) {
             currentCoroutineContext().ensureActive()
             val type = step["type"].asStrOrNull()?.trim()?.lowercase().orEmpty()
@@ -180,11 +199,12 @@ class ScreenTools(
             val x = step["x"].asIntOrNull()
             val y = step["y"].asIntOrNull()
             val pressEnter = step["press_enter"].asBoolOrNull() ?: false
+            val clearFirst = step["clear_first"].asBoolOrNull() ?: false
 
             val currentSnap = svc.lastSnapshot ?: initialSnap
             val preStepPkg = svc.currentPackageName()
             val preStepTree = currentSnap.treeText
-            val targetNode = when {
+            val targetNode = preResolvedTargets[idx] ?: when {
                 refId != null -> currentSnap.nodes.firstOrNull { it.refId == refId }
                     ?: if (labelQuery.isNotBlank()) findNodeByQuery(currentSnap.nodes, labelQuery) else null
                 labelQuery.isNotBlank() -> findNodeByQuery(currentSnap.nodes, labelQuery)
@@ -252,10 +272,11 @@ class ScreenTools(
                     if (x == null || y == null) false else svc.tapXy(x, y)
                 }
                 "type_text" -> {
-                    val (typed, reason) = svc.typeIntoRef(targetNode, textArg, pressEnter)
-                    if (!typed) {
+                    val res = svc.typeIntoRef(targetNode, textArg, pressEnter, clearFirst)
+                    lastTypeResult = res
+                    if (!res.ok) {
                         return ToolExecutionOutput(
-                            """{"ok":false,"error":"type_text failed: $reason","completed_steps":$completedCount}"""
+                            """{"ok":false,"error":"type_text failed: ${res.reason}","typed_verified":false,"completed_steps":$completedCount}"""
                         )
                     }
                     true
@@ -301,17 +322,16 @@ class ScreenTools(
                         }
                         ?: workSnap.nodes.filter { it.editable }.maxByOrNull { it.cy }
 
-                    var (typed, reason) = svc.typeIntoRef(editNode, textArg, pressEnter = false)
-                    if (!typed) {
+                    var typeRes = svc.typeIntoRef(editNode, textArg, pressEnter = false)
+                    if (!typeRes.ok) {
                         workSnap = svc.observeTree()
                         val retryEdit = workSnap.nodes.firstOrNull { it.editable }
-                        val retryRes = svc.typeIntoRef(retryEdit, textArg, pressEnter = false)
-                        typed = retryRes.first
-                        reason = retryRes.second
+                        typeRes = svc.typeIntoRef(retryEdit, textArg, pressEnter = false)
                     }
-                    if (!typed) {
+                    lastTypeResult = typeRes
+                    if (!typeRes.ok) {
                         return ToolExecutionOutput(
-                            """{"ok":false,"error":"reply_or_send type failed: $reason","completed_steps":$completedCount}"""
+                            """{"ok":false,"error":"reply_or_send type failed: ${typeRes.reason}","typed_verified":false,"completed_steps":$completedCount}"""
                         )
                     }
 
@@ -339,7 +359,7 @@ class ScreenTools(
                         }
                         tapped
                     } else if (pressEnter) {
-                        svc.typeIntoRef(editNode, textArg, pressEnter = true).first
+                        svc.typeIntoRef(editNode, textArg, pressEnter = true).ok
                     } else {
                         false
                     }
@@ -390,10 +410,13 @@ class ScreenTools(
                 )
             }
 
-            // Closed-loop post-step verification & automatic Shizuku kernel input recovery if UI didn't change
-            // NEVER double-tap on Keyguard PIN / masked password screens
-            if (allowFallbackTap && type in setOf("tap_ref", "tap_label", "tap_xy", "scroll", "swipe")) {
-                delay(140L)
+            // Closed-loop post-step verification & automatic Shizuku kernel input recovery if UI didn't change.
+            // NEVER double-tap EditTexts, Switches, CheckBoxes, or Keyguard PIN screens (prevents text selection & toggle flip-flops).
+            val isInputOrToggle = resolvedTapNode?.editable == true ||
+                resolvedTapNode?.checked != null ||
+                resolvedTapNode?.className in setOf("EditText", "Switch", "CheckBox", "RadioButton", "ToggleButton", "Spinner")
+            if (allowFallbackTap && !isInputOrToggle && type in setOf("tap_ref", "tap_label", "tap_xy", "scroll", "swipe")) {
+                delay(260L)
                 val postStepSnap = svc.observeTree()
                 if (postStepSnap.packageName == preStepPkg &&
                     postStepSnap.treeText == preStepTree &&
@@ -421,12 +444,10 @@ class ScreenTools(
                     if (recovered) {
                         Log.i(PipelineConfig.LOG_TAG, "[ScreenTools] Shizuku fallback input triggered for $type (screen was unchanged)")
                         delay(160L)
-                        svc.observeTree()
                     }
                 }
             } else if (idx < steps.size - 1 && type !in setOf("type_text", "reply_or_send")) {
                 delay(140L)
-                svc.observeTree()
             }
 
             lastStepWasWaitSettle = (type == "wait_settle")
@@ -444,6 +465,16 @@ class ScreenTools(
                 consecutiveSameTapCount = 0
             }
             screenJournal.record(svc.currentPackageName(), "did $type(${resolvedTapNode?.label?.take(24) ?: labelQuery.ifBlank { actionArg }})")
+
+            if (idx < steps.size - 1) {
+                val midPkg = svc.currentPackageName()
+                val midSnap = svc.observeTree()
+                if (midPkg != preStepPkg || midSnap.keyboardVisible != kbBefore) {
+                    batchStoppedEarly = true
+                    batchStopReason = if (midPkg != preStepPkg) "package_transitioned" else "keyboard_toggled"
+                    break
+                }
+            }
         }
 
         if (!lastStepWasWaitSettle) {
@@ -467,6 +498,7 @@ class ScreenTools(
             screenChanged = afterSnap.packageName != fgBefore ||
                 stripFocusHeader(afterSnap.treeText) != stripFocusHeader(treeBefore)
         }
+        val screenDiff = TreeCompressor.computeScreenDiff(initialSnap, afterSnap)
         Log.i(
             PipelineConfig.LOG_TAG,
             "[ScreenTools] ui_act completed $completedCount/${steps.size} steps on ${afterSnap.packageName} (screenChanged=$screenChanged, vision=${attachedScreenshot != null})"
@@ -482,7 +514,16 @@ class ScreenTools(
                 put("keyboard_visible", afterSnap.keyboardVisible)
                 afterSnap.focusedRefId?.let { put("focused_ref", it) }
                 put("screen_changed", screenChanged)
-                if (consecutiveSameTapCount >= 3) {
+                put("screen_diff", screenDiff)
+                lastTypeResult?.let { tr ->
+                    put("typed_verified", tr.verified)
+                    put("field_value_after", tr.fieldValueAfter)
+                }
+                if (batchStoppedEarly) {
+                    put("batch_stopped_early", true)
+                    put("batch_stop_reason", batchStopReason)
+                }
+                if (consecutiveSameTapCount >= 2) {
                     put(
                         "loop_warning",
                         "You tapped the same control $consecutiveSameTapCount times in a row. Stop repeating that tap; inspect the annotated screenshot or look for 'Send', 'OK', 'Apply', 'Done', 'Cancel', or use tap_label."

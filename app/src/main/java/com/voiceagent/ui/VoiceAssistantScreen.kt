@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -116,6 +117,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.voiceagent.audio.WakeDebugSnapshot
 import com.voiceagent.config.WakeCueMode
 import com.voiceagent.config.WakeSensitivity
 import com.voiceagent.tts.EmotionTagNormalizer
@@ -171,13 +173,16 @@ fun VoiceAssistantScreen(
     onRequestOverlay: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
-    onSaveCredentials: (deepgramKey: String, mercuryKey: String, fishKey: String, geminiEmail: String, geminiToken: String, lockPin: String) -> Unit,
+    onSaveCredentials: (deepgramKey: String, codivKey: String, fishKey: String, geminiEmail: String, geminiToken: String, lockPin: String) -> Unit,
     onClearLockPin: () -> Unit,
     onImportAccountsJson: () -> Unit,
     onSyncQuotasNow: () -> Unit,
     reminders: List<ScheduledReminderEntity> = emptyList(),
     pendingMedia: PendingMediaUi? = null,
     onWakeSensitivityChanged: (WakeSensitivity) -> Unit = {},
+    onToggleVoiceprint: (Boolean) -> Unit = {},
+    onEnrollVoiceprint: () -> Unit = {},
+    onClearVoiceprint: () -> Unit = {},
     onPickGallery: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     onClearPendingMedia: () -> Unit = {},
@@ -198,7 +203,11 @@ fun VoiceAssistantScreen(
     onStopAutonomousTask: (Long) -> Unit = {},
     onStopAllAutonomousTasks: () -> Unit = {},
     onRunAutonomousTaskNow: (Long) -> Unit = {},
-    onDeleteAutonomousTask: (Long) -> Unit = {}
+    onDeleteAutonomousTask: (Long) -> Unit = {},
+    floatingOverlayEnabled: Boolean = true,
+    floatingOverlayAutoHideIdle: Boolean = false,
+    onFloatingOverlayEnabledChanged: (Boolean) -> Unit = {},
+    onFloatingOverlayAutoHideChanged: (Boolean) -> Unit = {}
 ) {
     val palette = if (isDarkTheme) ObsidianDark else WarmAlabasterLight
     var route by remember { mutableStateOf(SarahRoute.HOME) }
@@ -245,10 +254,18 @@ fun VoiceAssistantScreen(
                 },
                 onWakeCueChanged = onWakeCueChanged,
                 onWakeSensitivityChanged = onWakeSensitivityChanged,
+                onToggleVoiceprint = onToggleVoiceprint,
+                onEnrollVoiceprint = onEnrollVoiceprint,
+                onClearVoiceprint = onClearVoiceprint,
                 onLanguageChanged = onLanguageChanged,
                 onThemeChanged = onDarkThemeChanged,
                 onDevDiagnosticsChanged = onDevDiagnosticsChanged,
-                onClearAllMemory = onClearAllMemory
+                onClearAllMemory = onClearAllMemory,
+                floatingOverlayEnabled = floatingOverlayEnabled,
+                floatingOverlayAutoHideIdle = floatingOverlayAutoHideIdle,
+                onFloatingOverlayEnabledChanged = onFloatingOverlayEnabledChanged,
+                onFloatingOverlayAutoHideChanged = onFloatingOverlayAutoHideChanged,
+                onRequestOverlayPermission = onRequestOverlay
             )
         }
 
@@ -272,8 +289,8 @@ fun VoiceAssistantScreen(
                 palette = palette,
                 credentials = credentials,
                 onBack = { route = SarahRoute.SETTINGS },
-                onSaveCredentials = { deepgram, mercury, fish, email, token, lockPin ->
-                    onSaveCredentials(deepgram, mercury, fish, email, token, lockPin.orEmpty())
+                onSaveCredentials = { deepgram, codiv, fish, email, token, lockPin ->
+                    onSaveCredentials(deepgram, codiv, fish, email, token, lockPin.orEmpty())
                 },
                 onImportAccountsJson = onImportAccountsJson,
                 onSyncGeminiQuota = onSyncQuotasNow,
@@ -450,6 +467,67 @@ fun VoiceAssistantScreen(
 }
 
 @Composable
+private fun WakeDebugStrip(
+    palette: SarahPalette,
+    debug: WakeDebugSnapshot,
+    phase: ConversationPhase
+) {
+    val dotColor = when {
+        debug.gateState == "ACTIVE" || debug.gateState.startsWith("HIT:") -> palette.sage
+        debug.gateState == "CAPPED" || debug.gateState == "COOLDOWN" -> Color(0xFFD97706)
+        else -> palette.muted.copy(alpha = 0.55f)
+    }
+    val activeText = debug.heardText.isNotBlank()
+    val shownText = when {
+        activeText -> debug.heardText
+        debug.lastHeardText.isNotBlank() -> "last: ${debug.lastHeardText}"
+        else -> "(nothing heard yet)"
+    }
+    Surface(
+        color = palette.stone,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, palette.hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Text(
+                    text = "WAKE:${debug.gateState} · VAD:${if (debug.vadSpeech) "ON" else "OFF"} · RMS:${"%.4f".format(debug.rms)} · G:${"%.1f".format(debug.gain)}x · Fed:${debug.framesFed}",
+                    color = palette.muted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = "Heard [${phase.name}]: $shownText",
+                color = if (activeText) palette.sienna else palette.ink.copy(alpha = 0.78f),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = if (activeText) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun HomeConversationScreen(
     palette: SarahPalette,
     snapshot: PipelineUiSnapshot,
@@ -608,6 +686,12 @@ private fun HomeConversationScreen(
                     )
                 }
             }
+
+            WakeDebugStrip(
+                palette = palette,
+                debug = snapshot.wakeDebug,
+                phase = snapshot.phase
+            )
 
             // Conversation + Editorial Welcome Feed
             LazyColumn(
@@ -1711,7 +1795,7 @@ private fun PreviewEditorialHome() {
         ),
         recentMessages = emptyList(),
         permissions = PermissionSummary(hasAccessibility = true, hasNotificationListener = true, shizukuRunning = true, shizukuGranted = true),
-        credentials = CredentialsUiState(deepgramConfigured = true, mercuryConfigured = true, geminiQuotaSummary = "Gemini 99%"),
+        credentials = CredentialsUiState(deepgramConfigured = true, codivConfigured = true, geminiQuotaSummary = "Gemini 99%"),
         isDarkTheme = false,
         devDiagnosticsEnabled = false,
         onStartService = {},

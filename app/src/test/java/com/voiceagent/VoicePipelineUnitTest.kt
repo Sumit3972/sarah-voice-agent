@@ -1,12 +1,21 @@
 package com.voiceagent
 
+import android.graphics.Rect
 import android.media.AudioManager
+import com.voiceagent.accessibility.TreeCompressor
+import com.voiceagent.accessibility.TreeSnapshot
+import com.voiceagent.accessibility.UiNodeRef
+import com.voiceagent.audio.AudioFrameAnalysis
 import com.voiceagent.audio.CallAndAudioFocusCoordinator
+import com.voiceagent.audio.ForegroundSpeechGate
 import com.voiceagent.audio.LocalWakeWordEngine
 import com.voiceagent.audio.PreRollRingBuffer
 import com.voiceagent.audio.SmartTurnDetector
+import com.voiceagent.audio.SpeakerVerifier
+import com.voiceagent.audio.WakeCuePlayer
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.SecretsProvider
+import com.voiceagent.llm.AntigravityCodeAssistProvider
 import com.voiceagent.llm.AntigravityOAuthManager
 import com.voiceagent.llm.MercuryDecideRouter
 import com.voiceagent.llm.OAuthAccountPool
@@ -109,6 +118,9 @@ class VoicePipelineUnitTest {
         assertFalse(VoiceCommandFilters.isLikelySelfEcho("Actually check December leave", "Hi my name is Sarah and I am ready."))
         assertFalse(VoiceCommandFilters.isLikelySelfEcho("Sarah tell me about Mars", "TCP uses congestion control in the kernel."))
         assertFalse(VoiceCommandFilters.isLikelySelfEcho("Sarah stop", "Hi my name is Sarah"))
+        assertTrue(VoiceCommandFilters.isLikelySelfEcho("Cancel the", "Canceled that and stayed on the home screen."))
+        assertTrue(VoiceCommandFilters.isLikelySelfEcho("canceled that", "Canceled that and stayed on the home screen."))
+        assertTrue(VoiceCommandFilters.isLikelySelfEcho("Cancel the h m", "Canceled that and stayed on the home screen."))
 
         assertTrue(VoiceCommandFilters.isLowValueFollowUpNoise("हाँ", assistantAskedQuestion = false))
         assertTrue(VoiceCommandFilters.isLowValueFollowUpNoise("पे।", assistantAskedQuestion = false))
@@ -359,6 +371,15 @@ class VoicePipelineUnitTest {
 
         assertTrue(LocalWakeWordEngine.matchesKeywordText("sarah"))
         assertFalse(LocalWakeWordEngine.matchesKeywordText("   "))
+        assertEquals("hey sarah", LocalWakeWordEngine.normalizeDetectedKeyword("@HEY_SARAH"))
+        assertEquals("sarah", LocalWakeWordEngine.normalizeDetectedKeyword("SARAH"))
+        assertEquals(1.6f to 0.28f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.STRICT))
+        assertEquals(2.6f to 0.15f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.BALANCED))
+        assertEquals(3.2f to 0.10f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.HIGH_PICKUP))
+        assertEquals("hey sarah", LocalWakeWordEngine.matchWakeTranscript("Hey Sarah open WhatsApp"))
+        assertEquals("sarah", LocalWakeWordEngine.matchWakeTranscript("Sarah"))
+        assertEquals("sarah", LocalWakeWordEngine.matchWakeTranscript("Sara, check battery"))
+        assertNull(LocalWakeWordEngine.matchWakeTranscript("Saraswati temple is open"))
         assertTrue(
             com.voiceagent.config.WakeSensitivity.STRICT.threshold >
                 com.voiceagent.config.WakeSensitivity.BALANCED.threshold
@@ -369,7 +390,7 @@ class VoicePipelineUnitTest {
         )
         assertEquals(1.0f, LocalWakeWordEngine.computeAdaptiveGain(0.15f), 0.01f)
         assertEquals(1.0f, LocalWakeWordEngine.computeAdaptiveGain(0.05f), 0.01f)
-        assertEquals(3.5f, LocalWakeWordEngine.computeAdaptiveGain(0.003f), 0.01f)
+        assertEquals(6.0f, LocalWakeWordEngine.computeAdaptiveGain(0.003f), 0.01f)
         assertEquals(1.0f, LocalWakeWordEngine.computeAdaptiveGain(0.0005f), 0.01f)
         val boosted = LocalWakeWordEngine.applyGainClamped(floatArrayOf(0.01f, -0.3f), 5.0f)
         assertEquals(0.05f, boosted[0], 0.001f)
@@ -398,6 +419,15 @@ class VoicePipelineUnitTest {
         assertEquals(1.39925f, mel[1], 0.01f)
         assertEquals(-0.53306f, mel[mel.size - 10], 0.01f)
         assertEquals(0.31765f, mel[mel.size - 1], 0.01f)
+
+        val quietClip = floatArrayOf(0.01f, -0.02f, 0.005f)
+        val (normQuiet, quietGain) = LocalWakeWordEngine.normalizeClipForMoonshine(quietClip)
+        assertTrue(quietGain > 10.0f && quietGain <= 12.0f)
+        assertTrue(normQuiet.all { kotlin.math.abs(it) <= 0.98f })
+        val loudClip = floatArrayOf(0.8f, -0.5f)
+        val (normLoud, loudGain) = LocalWakeWordEngine.normalizeClipForMoonshine(loudClip)
+        assertEquals(1.0f, loudGain, 0.01f)
+        assertEquals(0.8f, normLoud[0], 0.01f)
 
         ConfirmPolicyGate.clearPendingConfirmation()
         assertNull(ConfirmPolicyGate.pendingConfirmation.value)
@@ -471,5 +501,337 @@ class VoicePipelineUnitTest {
         assertFalse(VoiceCommandFilters.isWakeRescuedByPartialTail("s y", "Saraswati Temple is open today."))
         assertTrue(VoiceCommandFilters.containsWakeLookalikeWord("Saraswati Temple is open today."))
         assertFalse(VoiceCommandFilters.containsWakeLookalikeWord("what is my battery percentage?"))
+    }
+
+    @Test
+    fun foregroundSpeechGate_locksPrimaryVolumeAndRejectsQuietBackgroundSpeech() {
+        val gate = ForegroundSpeechGate()
+        gate.seedFromRmsDbfs(-18.0)
+
+        // Primary user close to mic (-21 dBFS, SNR 16 dB) -> accepted
+        val primary = AudioFrameAnalysis(
+            pcm16Bytes = ByteArray(0),
+            samples = ShortArray(0),
+            rmsDbfs = -21.0,
+            snrDb = 16.0,
+            noiseFloorDbfs = -37.0,
+            vadSpeech = true
+        )
+        assertTrue(gate.isPrimarySpeakerFrame(primary))
+
+        // Distant background talker (-36 dBFS, SNR 12 dB) -> rejected because anchor is -18 dBFS (min -27 dBFS)
+        val distantTalker = primary.copy(rmsDbfs = -36.0, snrDb = 12.0)
+        assertFalse(gate.isPrimarySpeakerFrame(distantTalker))
+
+        // Low SNR ambient bump (-22 dBFS, SNR 4 dB) -> rejected
+        val lowSnr = primary.copy(snrDb = 4.0)
+        assertFalse(gate.isPrimarySpeakerFrame(lowSnr))
+
+        // Whispered wake word (-38 dBFS) relaxes allowed drop by 4 dB (down to -42 dBFS floor)
+        gate.reset()
+        gate.seedFromRmsDbfs(-38.0)
+        assertTrue(gate.isPrimarySpeakerFrame(primary.copy(rmsDbfs = -41.5, snrDb = 9.0)))
+    }
+
+    @Test
+    fun deepgramClient_parsesFluxEagerEoTAndNovaDiarizedSpeakers() {
+        val novaUrl = DeepgramRealtimeWsClient.buildWebSocketUrl("auto")
+        assertTrue(novaUrl.contains("diarize=true"))
+        assertTrue(novaUrl.contains("endpointing=900"))
+        assertTrue(novaUrl.contains("utterance_end_ms=1800"))
+
+        val fluxUrl = DeepgramRealtimeWsClient.buildWebSocketUrl("en-IN")
+        assertTrue(fluxUrl.contains("eot_threshold=0.82"))
+        assertTrue(fluxUrl.contains("eager_eot_threshold=0.50"))
+        assertTrue(fluxUrl.contains("eot_timeout_ms=3500"))
+
+        val diarized = DeepgramRealtimeWsClient.parseMessage(
+            """{"type":"Results","is_final":true,"speech_final":false,"channel":{"alternatives":[{"transcript":"do this work","words":[{"word":"do","speaker":0},{"word":"this","speaker":0},{"word":"work","speaker":0}]}]}}""",
+            DeepgramMode.NOVA3_MULTI
+        )
+        assertTrue(diarized.any { it is SttEvent.SpeakerSegment && it.speakerId == 0 && it.text == "do this work" })
+
+        val eager = DeepgramRealtimeWsClient.parseMessage(
+            """{"type":"TurnInfo","event":"EagerEndOfTurn","transcript":"Sarah open YouTube","end_of_turn_confidence":0.62}""",
+            DeepgramMode.FLUX_EN
+        )
+        assertEquals(listOf(SttEvent.EagerEndOfTurn("Sarah open YouTube", 0.62)), eager)
+        assertEquals(
+            listOf(SttEvent.TurnResumed),
+            DeepgramRealtimeWsClient.parseMessage("""{"type":"TurnInfo","event":"TurnResumed"}""", DeepgramMode.FLUX_EN)
+        )
+    }
+
+    @Test
+    fun expandedLocalFastPath_matchesZeroLlmTogglesVolumeBrightnessAndApps() {
+        val torchOn = LocalFastPathMatcher.match("Sarah turn on the flashlight")
+        assertEquals("toggle_torch", torchOn?.action)
+
+        val wifiOff = LocalFastPathMatcher.match("Hey Sarah disable wifi")
+        assertEquals("system_toggle", wifiOff?.action)
+
+        val vol = LocalFastPathMatcher.match("set volume to 70%")
+        assertEquals("set_volume", vol?.action)
+
+        val bright = LocalFastPathMatcher.match("set brightness 45")
+        assertEquals("set_brightness", bright?.action)
+
+        val openWa = LocalFastPathMatcher.match("open whatsapp")
+        assertEquals("open_app", openWa?.action)
+
+        // Multi-step commands must still bypass fast-path
+        assertNull(LocalFastPathMatcher.match("open whatsapp and check messages"))
+    }
+
+    @Test
+    fun treeCompressor_computeScreenDiffAndPruneStaleUiTrees_workCorrectly() {
+        val beforeSnap = TreeSnapshot(
+            timestampMs = 1L,
+            packageName = "com.android.chrome",
+            nodes = listOf(
+                UiNodeRef(
+                    refId = 1, zone = "TOP_BAR", className = "EditText", label = "Search or type URL",
+                    viewId = "url_bar", bounds = Rect(10, 10, 500, 90),
+                    clickable = true, longClickable = false, editable = true, scrollable = false,
+                    checked = null, selected = false, isPassword = false, textValue = "", hintValue = "Search or type URL"
+                )
+            ),
+            treeText = "",
+            keyboardVisible = false
+        )
+        val afterSnap = TreeSnapshot(
+            timestampMs = 2L,
+            packageName = "com.android.chrome",
+            nodes = listOf(
+                UiNodeRef(
+                    refId = 1, zone = "TOP_BAR", className = "EditText", label = "latest AI news",
+                    viewId = "url_bar", bounds = Rect(10, 10, 500, 90),
+                    clickable = true, longClickable = false, editable = true, scrollable = false,
+                    checked = null, selected = false, isPassword = false, textValue = "latest AI news", hintValue = "Search or type URL"
+                ),
+                UiNodeRef(
+                    refId = 2, zone = "MAIN", className = "Button", label = "Go",
+                    viewId = "go_btn", bounds = Rect(520, 10, 620, 90),
+                    clickable = true, longClickable = false, editable = false, scrollable = false,
+                    checked = null, selected = false, isPassword = false
+                )
+            ),
+            treeText = "",
+            keyboardVisible = true
+        )
+        val diff = TreeCompressor.computeScreenDiff(beforeSnap, afterSnap)
+        assertTrue(diff.contains("keyboard: false -> true"))
+        assertTrue(diff.contains("+added(") && diff.contains("'Go'"))
+        assertTrue(diff.contains("-> 'latest AI news'"))
+
+        val contents = mutableListOf(
+            kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("user"))
+                put("parts", kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.buildJsonObject {
+                        put("functionResponse", kotlinx.serialization.json.buildJsonObject {
+                            put("name", kotlinx.serialization.json.JsonPrimitive("observe_screen"))
+                            put("response", kotlinx.serialization.json.buildJsonObject {
+                                put("package_name", kotlinx.serialization.json.JsonPrimitive("com.android.chrome"))
+                                put("ui_tree", kotlinx.serialization.json.JsonPrimitive("OLD_TREE_DATA"))
+                            })
+                        })
+                    })
+                    add(kotlinx.serialization.json.buildJsonObject {
+                        put("inlineData", kotlinx.serialization.json.buildJsonObject {
+                            put("mimeType", kotlinx.serialization.json.JsonPrimitive("image/webp"))
+                            put("data", kotlinx.serialization.json.JsonPrimitive("OLD_IMG"))
+                        })
+                    })
+                })
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("user"))
+                put("parts", kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.buildJsonObject {
+                        put("functionResponse", kotlinx.serialization.json.buildJsonObject {
+                            put("name", kotlinx.serialization.json.JsonPrimitive("ui_act"))
+                            put("response", kotlinx.serialization.json.buildJsonObject {
+                                put("package_name", kotlinx.serialization.json.JsonPrimitive("com.android.chrome"))
+                                put("ui_tree", kotlinx.serialization.json.JsonPrimitive("LATEST_TREE_DATA"))
+                            })
+                        })
+                    })
+                })
+            }
+        )
+        AntigravityCodeAssistProvider.pruneStaleUiTrees(contents)
+        val oldStr = contents[0].toString()
+        val newStr = contents[1].toString()
+        assertTrue(oldStr.contains("[PRUNED_OLD_TREE pkg=com.android.chrome]"))
+        assertFalse(oldStr.contains("OLD_TREE_DATA"))
+        assertFalse(oldStr.contains("OLD_IMG"))
+        assertTrue(newStr.contains("LATEST_TREE_DATA"))
+    }
+
+    @Test
+    fun codivDecideParser_extractsChoiceAndPredicateProbabilities() {
+        val sampleCodivJson = """
+            {
+              "model": "openjev-0.1",
+              "answers": [
+                {
+                  "type": "choice",
+                  "name": "action_bundle",
+                  "choice": "contacts_and_device",
+                  "confidence": 0.55
+                },
+                {
+                  "type": "predicate",
+                  "name": "needs_vision",
+                  "probability": 0.004
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = MercuryDecideRouter.parseCodivDecisionAnswers(sampleCodivJson)
+        assertEquals(
+            "contacts_and_device",
+            parsed["action_bundle"]?.get("choice")?.toString()?.trim('"')
+        )
+        assertEquals(
+            0.004,
+            parsed["needs_vision"]?.get("probability")?.toString()?.toDoubleOrNull() ?: -1.0,
+            0.0001
+        )
+    }
+
+    @Test
+    fun speakerVerifier_distinguishesEnrolledVoiceFromDifferentSpectrum() {
+        val verifier = SpeakerVerifier(context = null)
+        // Voice A: rich harmonic around 180 Hz + 540 Hz (male/low fundamental)
+        val voiceA = ShortArray(24_000) { i ->
+            val t = i / 16000.0
+            val sig = 0.40 * kotlin.math.sin(2.0 * Math.PI * 180.0 * t) +
+                0.25 * kotlin.math.sin(2.0 * Math.PI * 540.0 * t) +
+                0.10 * kotlin.math.sin(2.0 * Math.PI * 900.0 * t)
+            (sig * 16000.0).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        // Voice A variant (same speaker, slightly quieter)
+        val voiceAQuiet = ShortArray(24_000) { i -> (voiceA[i] * 0.65).toInt().toShort() }
+        // Voice B: very different higher-frequency spectrum (e.g., 1400 Hz + 2800 Hz)
+        val voiceB = ShortArray(24_000) { i ->
+            val t = i / 16000.0
+            val sig = 0.40 * kotlin.math.sin(2.0 * Math.PI * 1400.0 * t) +
+                0.25 * kotlin.math.sin(2.0 * Math.PI * 2800.0 * t)
+            (sig * 16000.0).toInt().coerceIn(-32767, 32767).toShort()
+        }
+
+        assertTrue(verifier.enroll(voiceA))
+        assertTrue(verifier.isEnrolled())
+        val (matchSame, simSame) = verifier.verify(voiceAQuiet)
+        val (matchDiff, simDiff) = verifier.verify(voiceB)
+        assertTrue("Expected same speaker match (sim=$simSame)", matchSame && simSame > 0.85f)
+        assertFalse("Expected different spectrum rejection (sim=$simDiff)", matchDiff)
+    }
+
+    @Test
+    fun floatingOverlayLogic_handlesVisibilityModesAndTapCollision() {
+        assertFalse(
+            com.voiceagent.ui.FloatingOverlayLogic.shouldShowOverlay(
+                enabled = true,
+                hasPermission = true,
+                appInForeground = true,
+                temporarilyDismissed = false,
+                autoHideWhenIdle = false,
+                phase = ConversationPhase.IDLE_STANDBY,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false
+            )
+        )
+        assertFalse(
+            com.voiceagent.ui.FloatingOverlayLogic.shouldShowOverlay(
+                enabled = true,
+                hasPermission = true,
+                appInForeground = false,
+                temporarilyDismissed = false,
+                autoHideWhenIdle = true,
+                phase = ConversationPhase.IDLE_STANDBY,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false
+            )
+        )
+        assertTrue(
+            com.voiceagent.ui.FloatingOverlayLogic.shouldShowOverlay(
+                enabled = true,
+                hasPermission = true,
+                appInForeground = false,
+                temporarilyDismissed = false,
+                autoHideWhenIdle = true,
+                phase = ConversationPhase.THINKING,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false
+            )
+        )
+
+        assertEquals(
+            com.voiceagent.ui.OverlayDisplayMode.BUBBLE,
+            com.voiceagent.ui.FloatingOverlayLogic.resolveOverlayMode(
+                userExpandedCard = false,
+                phase = ConversationPhase.IDLE_STANDBY,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false,
+                withinPostTurnGrace = false
+            )
+        )
+        assertEquals(
+            com.voiceagent.ui.OverlayDisplayMode.PILL,
+            com.voiceagent.ui.FloatingOverlayLogic.resolveOverlayMode(
+                userExpandedCard = false,
+                phase = ConversationPhase.THINKING,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false,
+                withinPostTurnGrace = false
+            )
+        )
+        assertEquals(
+            com.voiceagent.ui.OverlayDisplayMode.PILL,
+            com.voiceagent.ui.FloatingOverlayLogic.resolveOverlayMode(
+                userExpandedCard = false,
+                phase = ConversationPhase.IDLE_STANDBY,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = false,
+                withinPostTurnGrace = true
+            )
+        )
+        assertEquals(
+            com.voiceagent.ui.OverlayDisplayMode.CARD,
+            com.voiceagent.ui.FloatingOverlayLogic.resolveOverlayMode(
+                userExpandedCard = false,
+                phase = ConversationPhase.THINKING,
+                activeAutonomousCount = 0,
+                hasPendingConfirmation = true,
+                withinPostTurnGrace = false
+            )
+        )
+
+        assertTrue(com.voiceagent.ui.FloatingOverlayLogic.doesPointOverlapBounds(110, 220, 100, 200, 180, 280, marginPx = 24))
+        assertTrue(com.voiceagent.ui.FloatingOverlayLogic.doesPointOverlapBounds(85, 220, 100, 200, 180, 280, marginPx = 24))
+        assertFalse(com.voiceagent.ui.FloatingOverlayLogic.doesPointOverlapBounds(300, 500, 100, 200, 180, 280, marginPx = 24))
+    }
+
+    @Test
+    fun emotionTagNormalizer_allowsOpenDomainFishAudioTagsAndStripsForDisplay() {
+        val raw = "[whisper in a small voice] Okay, [laughing nervously] here is a quick secret [tired but relieved] done!"
+        val forSpeech = com.voiceagent.tts.EmotionTagNormalizer.sanitizeForSpeech(raw)
+        assertTrue(forSpeech.contains("[whisper in a small voice]"))
+        assertTrue(forSpeech.contains("[laughing nervously]"))
+        assertTrue(forSpeech.contains("[tired but relieved]"))
+
+        val forDisplay = com.voiceagent.tts.EmotionTagNormalizer.stripTagsForDisplay(raw)
+        assertFalse(forDisplay.contains("["))
+        assertFalse(forDisplay.contains("]"))
+        assertTrue(forDisplay.contains("Okay, here is a quick secret done!"))
+
+        // UI refs and internal tokens must never become spoken vocal directions
+        val nonVocal = com.voiceagent.tts.EmotionTagNormalizer.sanitizeForSpeech("Tap [1] now [IGNORE_NOISE] [ESCALATE_GEMINI]")
+        assertFalse(nonVocal.contains("[1]"))
+        assertFalse(nonVocal.contains("IGNORE_NOISE"))
+        assertFalse(nonVocal.contains("ESCALATE_GEMINI"))
     }
 }

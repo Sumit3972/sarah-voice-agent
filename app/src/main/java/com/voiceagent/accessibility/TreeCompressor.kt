@@ -20,7 +20,11 @@ data class UiNodeRef(
     val scrollable: Boolean,
     val checked: Boolean?,
     val selected: Boolean,
-    val isPassword: Boolean
+    val isPassword: Boolean,
+    val textValue: String = "",
+    val hintValue: String = "",
+    val enabled: Boolean = true,
+    val focused: Boolean = false
 ) {
     val cx: Int get() = bounds.centerX()
     val cy: Int get() = bounds.centerY()
@@ -38,6 +42,10 @@ data class TreeSnapshot(
 object TreeCompressor {
     private const val MAX_RENDERED_NODES = 85
     private val NON_ALNUM = Regex("\\s+")
+    private val SELECTION_TOOLBAR_LABELS = setOf(
+        "cut", "copy", "paste", "select all", "share", "autofill",
+        "clipboard", "web search", "translate", "more options"
+    )
 
     private data class Candidate(
         val node: AccessibilityNodeInfo,
@@ -87,6 +95,9 @@ object TreeCompressor {
         }
 
         for (w in windows) {
+            if (isFloatingSelectionToolbar(w, screenHeight, focusQuery)) {
+                continue
+            }
             val r = w.root ?: continue
             val pkg = r.packageName?.toString().orEmpty()
             w.getBoundsInScreen(rectTmp)
@@ -186,8 +197,15 @@ object TreeCompressor {
             @Suppress("DEPRECATION")
             val checkedState = if (c.node.isCheckable) c.node.isChecked else null
             val assignedRef = refCounter++
-            if (focusedRefId == null && (c.node.isFocused || c.node.isAccessibilityFocused) && (c.node.isEditable || c.node.isClickable)) {
+            val isFocused = c.node.isFocused || c.node.isAccessibilityFocused
+            if (focusedRefId == null && isFocused && (c.node.isEditable || c.node.isClickable)) {
                 focusedRefId = assignedRef
+            }
+            val rawTextVal = if (isPassword) "" else c.node.text?.toString()?.trim().orEmpty().replace(NON_ALNUM, " ")
+            val rawHintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                c.node.hintText?.toString()?.trim().orEmpty().replace(NON_ALNUM, " ")
+            } else {
+                ""
             }
             refs += UiNodeRef(
                 refId = assignedRef,
@@ -202,7 +220,11 @@ object TreeCompressor {
                 scrollable = c.node.isScrollable,
                 checked = checkedState,
                 selected = c.node.isSelected,
-                isPassword = isPassword
+                isPassword = isPassword,
+                textValue = rawTextVal,
+                hintValue = rawHintVal,
+                enabled = c.node.isEnabled,
+                focused = isFocused
             )
         }
 
@@ -224,12 +246,24 @@ object TreeCompressor {
             if (n.editable) flags += "edit"
             if (n.scrollable) flags += "scroll"
             if (n.selected) flags += "selected"
+            if (n.focused) flags += "focused"
+            if (!n.enabled) flags += "disabled"
             if (n.checked != null) flags += if (n.checked) "checked" else "unchecked"
             if (n.isPassword) flags += "PASSWORD"
 
             sb.append("[").append(n.refId).append("] [").append(n.zone).append("] ")
                 .append(n.className)
-            if (n.label.isNotBlank()) {
+            if (n.editable && !n.isPassword) {
+                if (n.textValue.isNotBlank()) {
+                    sb.append(" val=\"").append(n.textValue.replace("\"", "'").take(90)).append("\"")
+                }
+                if (n.hintValue.isNotBlank() && !n.hintValue.equals(n.textValue, ignoreCase = true)) {
+                    sb.append(" hint=\"").append(n.hintValue.replace("\"", "'").take(60)).append("\"")
+                }
+                if (n.textValue.isBlank() && n.hintValue.isBlank() && n.label.isNotBlank()) {
+                    sb.append(" hint=\"").append(n.label.replace("\"", "'").take(60)).append("\"")
+                }
+            } else if (n.label.isNotBlank()) {
                 sb.append(" \"").append(n.label.replace("\"", "'").take(90)).append("\"")
             }
             if (n.viewId.isNotBlank()) {
@@ -261,7 +295,7 @@ object TreeCompressor {
         screenHeight: Int,
         depth: Int
     ) {
-        if (depth > 34 || out.size >= 260) return
+        if (depth > 34 || out.size >= 600) return
         if (!node.isVisibleToUser) return
 
         val rect = Rect()
@@ -386,5 +420,64 @@ object TreeCompressor {
     private fun shortViewId(node: AccessibilityNodeInfo): String {
         val id = node.viewIdResourceName ?: return ""
         return id.substringAfter(":id/", id)
+    }
+
+    private fun isFloatingSelectionToolbar(
+        w: AccessibilityWindowInfo,
+        screenHeight: Int,
+        focusQuery: String?
+    ): Boolean {
+        val fq = focusQuery?.lowercase().orEmpty()
+        if (fq.contains("cut") || fq.contains("copy") || fq.contains("paste") || fq.contains("select")) {
+            return false
+        }
+        val rect = Rect()
+        w.getBoundsInScreen(rect)
+        if (screenHeight > 0 && rect.height() >= (screenHeight * 0.18).toInt()) {
+            return false
+        }
+        val root = w.root ?: return false
+        val leafLabels = mutableListOf<String>()
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 6 || leafLabels.size > 10) return
+            val lbl = directNodeLabel(n).trim().lowercase()
+            if (n.isClickable && lbl.isNotBlank()) leafLabels += lbl
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { walk(it, depth + 1) }
+            }
+        }
+        walk(root, 0)
+        return leafLabels.isNotEmpty() &&
+            leafLabels.any { it in setOf("cut", "copy", "paste", "select all") } &&
+            leafLabels.all { it in SELECTION_TOOLBAR_LABELS }
+    }
+
+    fun computeScreenDiff(before: TreeSnapshot, after: TreeSnapshot): String {
+        val parts = mutableListOf<String>()
+        if (before.packageName != after.packageName) {
+            parts += "pkg: ${before.packageName} -> ${after.packageName}"
+        }
+        if (before.keyboardVisible != after.keyboardVisible) {
+            parts += "keyboard: ${before.keyboardVisible} -> ${after.keyboardVisible}"
+        }
+        fun nodeKey(n: UiNodeRef): String = n.viewId.ifBlank { "${n.className}:${n.label}" }
+
+        val beforeLabels = before.nodes.mapNotNull { it.label.takeIf { l -> l.isNotBlank() } }.toSet()
+        val afterLabels = after.nodes.mapNotNull { it.label.takeIf { l -> l.isNotBlank() } }.toSet()
+        val added = (afterLabels - beforeLabels).take(5)
+        val removed = (beforeLabels - afterLabels).take(4)
+        if (added.isNotEmpty()) parts += "+added(${added.joinToString(", ") { "'${it.take(28)}'" }})"
+        if (removed.isNotEmpty()) parts += "-removed(${removed.joinToString(", ") { "'${it.take(24)}'" }})"
+
+        val beforeEdits = before.nodes.filter { it.editable }.associateBy { nodeKey(it) }
+        val editChanges = mutableListOf<String>()
+        for (n in after.nodes.filter { it.editable }) {
+            val prev = beforeEdits[nodeKey(n)]
+            if (prev != null && prev.textValue != n.textValue) {
+                editChanges += "~[${n.refId}] ${n.className}: '${prev.textValue.take(24)}' -> '${n.textValue.take(32)}'"
+            }
+        }
+        if (editChanges.isNotEmpty()) parts += editChanges.joinToString("; ")
+        return if (parts.isEmpty()) "no_structural_diff" else parts.joinToString(" | ")
     }
 }

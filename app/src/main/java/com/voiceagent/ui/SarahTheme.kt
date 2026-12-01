@@ -96,8 +96,8 @@ data class PendingMediaUi(
 data class CredentialsUiState(
     val deepgramKey: String = "",
     val deepgramConfigured: Boolean = false,
-    val mercuryKey: String = "",
-    val mercuryConfigured: Boolean = false,
+    val codivKey: String = "",
+    val codivConfigured: Boolean = false,
     val fishOverrideKey: String = "",
     val fishBuiltInActive: Boolean = true,
     val geminiEmail: String = "",

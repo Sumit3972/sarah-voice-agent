@@ -1,9 +1,8 @@
 package com.voiceagent.tts
 
 /**
- * Normalizes LLM text into clean spoken prose while preserving official Fish Audio S2 / S2.1 Pro
- * square-bracket inline & mid-sentence emotion/paralinguistic tags such as [laughing], [sigh],
- * [happy], [excited], [whispering], [warmly], [soft tone], [chuckle], [curious], etc.
+ * Normalizes LLM text into clean spoken prose while preserving open-domain Fish Audio S2 / S2.1 Pro
+ * square-bracket vocal directions (e.g. [laughing], [whisper in a small voice], [tired but relieved]).
  */
 object EmotionTagNormalizer {
     private val EMOJI_REGEX = Regex("[\\x{1F300}-\\x{1FAFF}\\x{2600}-\\x{27BF}]")
@@ -13,13 +12,16 @@ object EmotionTagNormalizer {
         "\\(([a-zA-Z][a-zA-Z\\s-]{1,28})\\)"
     )
 
-    private val KNOWN_VOCAL_KEYWORDS = setOf(
-        "happy", "excited", "calm", "soft", "warm", "warmly", "whisper", "whispering", "whispers",
-        "laugh", "laughing", "laughs", "chuckle", "chuckles", "giggle", "giggles", "sigh", "sighs",
-        "gasp", "gasps", "curious", "cheerful", "empathetic", "playful", "playfully", "serious",
-        "sad", "surprised", "thinking", "gentle", "gently", "voice breaking", "breathy", "nervous",
-        "nervously", "proud", "proudly", "amused", "bright", "tired", "relieved", "soothing",
-        "pause", "short pause", "long pause", "clear throat"
+    private val LEGACY_PAREN_CUES = setOf(
+        "happy", "sad", "excited", "laughing", "laughs", "chuckle", "chuckles",
+        "sigh", "sighs", "whispering", "whispers", "whisper", "gasp", "gasps",
+        "soft", "warmly", "curious", "surprised", "angry", "calm"
+    )
+
+    private val BLOCKED_TAG_FRAGMENTS = setOf(
+        "escalate_gemini", "ignore_noise", "untrusted_", "http", "www.",
+        "tool_", "live device", "known user", "recent past", "follow-up mode",
+        "top_bar", "bottom_tab", "main"
     )
 
     fun sanitizeForSpeech(
@@ -96,30 +98,23 @@ object EmotionTagNormalizer {
     }
 
     private fun isLikelyVocalTag(rawLower: String): Boolean {
-        if (rawLower.isBlank() || rawLower.length > 36) return false
-        if (rawLower.startsWith("escalate") || rawLower.startsWith("http") || rawLower.startsWith("tool")) {
-            return false
-        }
-        return KNOWN_VOCAL_KEYWORDS.any { kw ->
-            rawLower == kw || rawLower.contains(kw)
-        }
+        if (rawLower.isBlank() || rawLower.length > 28) return false
+        return rawLower in LEGACY_PAREN_CUES
     }
 
     private fun normalizeBracketTag(rawContent: String): String? {
         val raw = rawContent.trim().lowercase().replace(Regex("\\s+"), " ")
-        if (raw.isBlank() || raw.length > 40) return null
+        if (raw.isBlank() || raw.length > 64) return null
         if (raw.all { it.isDigit() }) return null // never speak UI ref markers [1]
-        if (raw.contains("escalate_gemini") || raw.contains("untrusted_") || raw.startsWith("http")) return null
+        if (BLOCKED_TAG_FRAGMENTS.any { raw == it || raw.contains(it) }) return null
+        if (raw.startsWith("call ") || raw.startsWith("result ")) return null
 
-        return when {
-            raw == "slight laugh" || raw == "chuckle" || raw == "chuckles" -> "[chuckle]"
-            raw == "laughs" || raw == "laughing" -> "[laughing]"
-            raw == "sighs" || raw == "sigh" -> "[sigh]"
-            raw == "whisper" || raw == "whispering" || raw == "whispers" -> "[whispering]"
-            isLikelyVocalTag(raw) -> "[$raw]"
-            // Allow concise 1-3 word alphabetical descriptive S2.1 Pro vocal instructions
-            raw.split(' ').size <= 3 && raw.all { it.isLetter() || it == ' ' || it == '-' } -> "[$raw]"
-            else -> null
-        }
+        val words = raw.split(' ').filter { it.isNotBlank() }
+        if (words.size > 8) return null
+        val hasLetter = raw.any { it.isLetter() }
+        val validChars = raw.all { it.isLetter() || it == ' ' || it == '-' || it == ',' || it == '\'' }
+        if (!hasLetter || !validChars) return null
+
+        return "[$raw]"
     }
 }

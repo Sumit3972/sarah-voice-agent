@@ -16,11 +16,14 @@ import com.voiceagent.accessibility.SaraAccessibilityService
 import com.voiceagent.audio.AudioFrameAnalysis
 import com.voiceagent.audio.AudioPipeline
 import com.voiceagent.audio.CallAndAudioFocusCoordinator
+import com.voiceagent.audio.ForegroundSpeechGate
 import com.voiceagent.audio.LocalWakeWordEngine
 import com.voiceagent.audio.LowLatencyAudioPlayer
 import com.voiceagent.audio.PreRollRingBuffer
 import com.voiceagent.audio.SmartTurnDetector
+import com.voiceagent.audio.SpeakerVerifier
 import com.voiceagent.audio.WakeCuePlayer
+import com.voiceagent.audio.WakeDebugSnapshot
 import com.voiceagent.autonomous.SwarmOrchestrator
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.SecretsProvider
@@ -60,6 +63,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Locale
@@ -191,10 +195,16 @@ object VoiceCommandFilters {
         val replyTokens = normReply.split(' ').filter { it.length >= 2 }.toSet()
         val heardTokens = normHeard.split(' ').filter { it.length >= 2 }
         if (heardTokens.isNotEmpty() && replyTokens.isNotEmpty()) {
-            val matchedCount = heardTokens.count { it in replyTokens }
+            val matchedTokens = heardTokens.filter { h ->
+                h in replyTokens || (h.length >= 4 && replyTokens.any { r ->
+                    r.length >= 4 && (r.startsWith(h) || h.startsWith(r))
+                })
+            }
+            val matchedCount = matchedTokens.size
             val overlap = matchedCount.toDouble() / heardTokens.size.toDouble()
             if (heardTokens.size == 1 && matchedCount == 1) return true
             if (heardTokens.size >= 2 && overlap >= 0.65 && normHeard.length >= 6) return true
+            if (heardTokens.size >= 2 && overlap >= 0.50 && matchedTokens.any { it.length >= 4 }) return true
         }
 
         if (stripWakeWord(heardText) != null && normAfter.isBlank() && PipelineConfig.WAKE_VARIANTS.any { v ->
@@ -251,7 +261,8 @@ object VoiceCommandFilters {
 data class LocalFastPathAction(
     val toolName: String,
     val action: String,
-    val spokenConfirm: String
+    val spokenConfirm: String,
+    val extraArgs: JsonObject = buildJsonObject {}
 )
 
 internal object LocalFastPathMatcher {
@@ -263,6 +274,24 @@ internal object LocalFastPathMatcher {
         "\\b(and|then|after|also|before|while|because|if|when|except|but)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val VOLUME_SET_REGEX = Regex("^(?:set|change|make)?\\s*(?:the\\s+)?(?:media\\s+)?volume\\s+(?:to\\s+)?(\\d{1,3})\\s*%?$")
+    private val BRIGHTNESS_SET_REGEX = Regex("^(?:set|change|make)?\\s*(?:the\\s+)?(?:screen\\s+)?brightness\\s+(?:to\\s+)?(\\d{1,3})\\s*%?$")
+    private val QUICK_APP_MAP = mapOf(
+        "whatsapp" to "WhatsApp",
+        "youtube" to "YouTube",
+        "chrome" to "Chrome",
+        "instagram" to "Instagram",
+        "spotify" to "Spotify",
+        "telegram" to "Telegram",
+        "maps" to "Maps",
+        "google maps" to "Maps",
+        "settings" to "Settings",
+        "camera" to "Camera",
+        "gmail" to "Gmail",
+        "clock" to "Clock"
+    )
+    private val SYSTEM_TOGGLE_REGEX = Regex("^(turn on|enable|switch on|turn off|disable|switch off)\\s+(?:the\\s+)?(wifi|wi-fi|bluetooth|hotspot|location|gps|airplane(?: mode)?|auto[- ]?rotate|dnd|do not disturb|dark mode|battery saver|power saver)$")
+    private val OPEN_APP_REGEX = Regex("^(?:open|launch|start)\\s+([a-z\\s]+)$")
 
     fun match(userText: String): LocalFastPathAction? {
         var norm = userText.trim()
@@ -274,6 +303,70 @@ internal object LocalFastPathMatcher {
         }
         norm = norm.removeSuffix(" please").removeSuffix(" now").trim()
         if (norm.isBlank() || MULTI_STEP_GUARD_REGEX.containsMatchIn(norm)) return null
+
+        VOLUME_SET_REGEX.matchEntire(norm)?.let { m ->
+            val pct = m.groupValues[1].toIntOrNull()?.coerceIn(0, 100) ?: return@let
+            return LocalFastPathAction(
+                toolName = "device_intent",
+                action = "set_volume",
+                spokenConfirm = "Volume set to $pct percent.",
+                extraArgs = buildJsonObject {
+                    put("target", "music")
+                    put("value", pct)
+                }
+            )
+        }
+
+        BRIGHTNESS_SET_REGEX.matchEntire(norm)?.let { m ->
+            val pct = m.groupValues[1].toIntOrNull()?.coerceIn(5, 100) ?: return@let
+            return LocalFastPathAction(
+                toolName = "device_intent",
+                action = "set_brightness",
+                spokenConfirm = "Brightness set to $pct percent.",
+                extraArgs = buildJsonObject {
+                    put("value", pct)
+                }
+            )
+        }
+
+        SYSTEM_TOGGLE_REGEX.matchEntire(norm)?.let { m ->
+            val enable = m.groupValues[1].let { it.startsWith("turn on") || it.startsWith("enable") || it.startsWith("switch on") }
+            val rawTarget = m.groupValues[2]
+            val targetKey = when {
+                rawTarget == "wi-fi" || rawTarget == "wifi" -> "wifi"
+                rawTarget == "gps" || rawTarget == "location" -> "location"
+                rawTarget.startsWith("airplane") -> "airplane"
+                rawTarget.startsWith("auto") -> "auto_rotate"
+                rawTarget == "do not disturb" || rawTarget == "dnd" -> "dnd"
+                rawTarget == "dark mode" -> "dark_mode"
+                rawTarget == "battery saver" || rawTarget == "power saver" -> "battery_saver"
+                else -> rawTarget
+            }
+            return LocalFastPathAction(
+                toolName = "device_intent",
+                action = "system_toggle",
+                spokenConfirm = "Turned ${rawTarget.replace('_', ' ')} ${if (enable) "on" else "off"}.",
+                extraArgs = buildJsonObject {
+                    put("target", targetKey)
+                    put("enabled", enable)
+                }
+            )
+        }
+
+        OPEN_APP_REGEX.matchEntire(norm)?.let { m ->
+            val appQuery = m.groupValues[1].trim()
+            val appName = QUICK_APP_MAP[appQuery]
+            if (appName != null) {
+                return LocalFastPathAction(
+                    toolName = "device_intent",
+                    action = "open_app",
+                    spokenConfirm = "Opened $appName.",
+                    extraArgs = buildJsonObject {
+                        put("target", appName)
+                    }
+                )
+            }
+        }
 
         return when {
             Regex("^(turn off (the |my )?screen|screen off|lock (the |my )?(phone|screen|device))$").matches(norm) ->
@@ -288,6 +381,12 @@ internal object LocalFastPathMatcher {
                 LocalFastPathAction("device_intent", "close_all_apps", "Closed background apps.")
             Regex("^stop all (background )?(tasks?|loops?|routines?|jobs?|automations?)$").matches(norm) ->
                 LocalFastPathAction("autonomous_task", "stop_all_tasks", "Stopped all autonomous tasks.")
+            Regex("^(turn on|enable|switch on) (the )?(flashlight|torch)$").matches(norm) ->
+                LocalFastPathAction("device_intent", "toggle_torch", "Flashlight on.", buildJsonObject { put("enabled", true) })
+            Regex("^(turn off|disable|switch off) (the )?(flashlight|torch)$").matches(norm) ->
+                LocalFastPathAction("device_intent", "toggle_torch", "Flashlight off.", buildJsonObject { put("enabled", false) })
+            Regex("^take (a )?screenshot$").matches(norm) ->
+                LocalFastPathAction("device_intent", "take_screenshot", "Screenshot saved.")
             else -> null
         }
     }
@@ -309,8 +408,12 @@ data class PipelineUiSnapshot(
     val sttLanguageCode: String = PipelineConfig.DEFAULT_LANGUAGE_CODE,
     val recentActionSteps: List<String> = emptyList(),
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.BALANCED,
+    val wakeDebug: WakeDebugSnapshot = WakeDebugSnapshot(),
     val pendingConfirmation: PendingSafetyConfirmation? = null,
-    val callPaused: Boolean = false
+    val callPaused: Boolean = false,
+    val voiceprintEnabled: Boolean = false,
+    val voiceprintEnrolled: Boolean = false,
+    val voiceprintEnrolling: Boolean = false
 )
 
 class TurnStateMachine(
@@ -328,18 +431,22 @@ class TurnStateMachine(
 ) {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val audioPipeline = AudioPipeline(appContext)
+    private val foregroundGate = ForegroundSpeechGate()
     private val preRollRing = PreRollRingBuffer(PipelineConfig.PRE_ROLL_SAMPLES)
     private val smartTurn = SmartTurnDetector()
     private val wakeCuePlayer = WakeCuePlayer(appContext)
     private val callCoordinator = CallAndAudioFocusCoordinator(appContext)
     private val localWakeEngine = LocalWakeWordEngine(appContext)
+    private val speakerVerifier = SpeakerVerifier(appContext)
 
     private val _state = MutableStateFlow(
         PipelineUiSnapshot(
             activeSessionId = sessionManager.activeSessionId(),
             wakeCueMode = SecretsProvider.getWakeCueMode(appContext),
             sttLanguageCode = SecretsProvider.getLanguageMode(appContext),
-            wakeSensitivity = SecretsProvider.getWakeSensitivity(appContext)
+            wakeSensitivity = SecretsProvider.getWakeSensitivity(appContext),
+            voiceprintEnabled = SecretsProvider.isVoiceprintEnabled(appContext) && speakerVerifier.isEnrolled(),
+            voiceprintEnrolled = speakerVerifier.isEnrolled()
         )
     )
     val state: StateFlow<PipelineUiSnapshot> = _state.asStateFlow()
@@ -376,8 +483,23 @@ class TurnStateMachine(
     // Acoustic tracking counters (accessed strictly on the single audio thread)
     private var consecutiveSpeechFrames = 0
     private var silenceAccumulatorMs = 0L
+    private var foregroundSilenceMs = 0L
     private var utteranceDurationMs = 0L
     private var consecutivePeakVadFrames = 0
+    @Volatile
+    private var voiceprintCheckFrames = 0
+    private var voiceprintRejectedLastWindow = false
+    private val voiceprintEnrollingActive = AtomicBoolean(false)
+    private val enrollmentSamples = java.util.ArrayList<Short>(48_000)
+    @Volatile
+    private var enrollmentStartedAtMs = 0L
+    private var lastPrimaryTranscriptUpdateMs = 0L
+    @Volatile
+    private var lastNormalizedPrimaryText = ""
+    @Volatile
+    private var primarySpeakerId: Int? = null
+    @Volatile
+    private var consecutiveForeignSpeakerSegments: Int = 0
     @Volatile
     private var sttTurnOpen = false
     private val pendingSttFrames = java.util.concurrent.ConcurrentLinkedQueue<ShortArray>()
@@ -421,6 +543,11 @@ class TurnStateMachine(
     private var lastBargeInCheckedText: String = ""
     @Volatile
     private var latestBargeInText: String = ""
+    private var lastWakeDebugUiPushMs = 0L
+    private var lastWakeDebugGate = ""
+    private var lastWakeDebugHeard = ""
+    @Volatile
+    private var cachedHeadsetConnected = false
 
     init {
         localWakeEngine.reconfigure(SecretsProvider.getWakeSensitivity(appContext))
@@ -429,6 +556,10 @@ class TurnStateMachine(
                 when (ev) {
                     is SttEvent.Partial -> handleIncomingPartial(ev.text)
                     is SttEvent.Final -> handleIncomingFinal(ev.text)
+                    is SttEvent.SpeakerSegment -> handleIncomingSpeakerSegment(ev)
+                    is SttEvent.SpeechEnd -> handleIncomingSpeechEnd()
+                    is SttEvent.EagerEndOfTurn -> handleIncomingEagerEndOfTurn(ev.text, ev.confidence)
+                    is SttEvent.TurnResumed -> {}
                     is SttEvent.EndOfTurn -> handleIncomingEndOfTurn(ev.text, ev.confidence)
                     is SttEvent.Error -> Log.w(PipelineConfig.LOG_TAG, "[STT Event Error] ${ev.message}")
                     else -> {}
@@ -500,6 +631,32 @@ class TurnStateMachine(
         SecretsProvider.setWakeSensitivity(appContext, sensitivity)
         _state.update { it.copy(wakeSensitivity = sensitivity) }
         localWakeEngine.reconfigure(sensitivity)
+    }
+
+    fun setVoiceprintEnabled(enabled: Boolean) {
+        val effective = enabled && speakerVerifier.isEnrolled()
+        SecretsProvider.setVoiceprintEnabled(appContext, effective)
+        _state.update { it.copy(voiceprintEnabled = effective, voiceprintEnrolled = speakerVerifier.isEnrolled()) }
+    }
+
+    fun startVoiceprintEnrollment() {
+        if (voiceprintEnrollingActive.getAndSet(true)) return
+        synchronized(enrollmentSamples) { enrollmentSamples.clear() }
+        enrollmentStartedAtMs = System.currentTimeMillis()
+        _state.update { it.copy(voiceprintEnrolling = true, routingReason = "speak normally for 4s") }
+    }
+
+    fun clearVoiceprint() {
+        voiceprintEnrollingActive.set(false)
+        synchronized(enrollmentSamples) { enrollmentSamples.clear() }
+        speakerVerifier.clear()
+        _state.update {
+            it.copy(
+                voiceprintEnabled = false,
+                voiceprintEnrolled = false,
+                voiceprintEnrolling = false
+            )
+        }
     }
 
     fun resolvePendingConfirmation(approved: Boolean) {
@@ -717,7 +874,6 @@ class TurnStateMachine(
 
         var lastUiMeterUpdateMs = 0L
         var lastUiSpeechActive = false
-        var cachedHeadsetConnected = false
         var lastHeadsetCheckMs = 0L
         var cachedCallActive = false
         var lastCallCheckMs = 0L
@@ -808,6 +964,33 @@ class TurnStateMachine(
 
                 val analysis = audioPipeline.processFrame(frameShorts, read)
 
+                if (voiceprintEnrollingActive.get()) {
+                    val elapsedEnroll = now - enrollmentStartedAtMs
+                    val collectedSize = synchronized(enrollmentSamples) {
+                        if (analysis.vadSpeech || analysis.snrDb >= 3.0) {
+                            for (i in 0 until read) enrollmentSamples.add(analysis.samples[i])
+                        }
+                        enrollmentSamples.size
+                    }
+                    if ((collectedSize >= 48_000) || (elapsedEnroll >= 4200L && collectedSize >= SpeakerVerifier.MIN_SAMPLES) || elapsedEnroll >= 7000L) {
+                        voiceprintEnrollingActive.set(false)
+                        val buf = synchronized(enrollmentSamples) {
+                            val arr = ShortArray(enrollmentSamples.size) { idx -> enrollmentSamples[idx] }
+                            enrollmentSamples.clear()
+                            arr
+                        }
+                        val ok = speakerVerifier.enroll(buf)
+                        _state.update {
+                            it.copy(
+                                voiceprintEnrolling = false,
+                                voiceprintEnrolled = speakerVerifier.isEnrolled(),
+                                voiceprintEnabled = ok && speakerVerifier.isEnrolled(),
+                                routingReason = if (ok) "voiceprint enrolled" else "voiceprint needs louder speech"
+                            )
+                        }
+                    }
+                }
+
                 if (phase == ConversationPhase.IDLE_STANDBY || phase == ConversationPhase.LISTENING) {
                     preRollRing.push(analysis.samples, read)
                 } else if (phase == ConversationPhase.SPEAKING_REPLY || phase == ConversationPhase.THINKING) {
@@ -855,8 +1038,15 @@ class TurnStateMachine(
         when (phase) {
             ConversationPhase.IDLE_STANDBY -> {
                 if (localWakeEngine.isAvailable) {
-                    val wakeAudioActive = frame.vadSpeech || frame.snrDb >= 2.2
+                    val wakeAudioActive = frame.vadSpeech || (frame.snrDb >= 3.5 && frame.rmsDbfs >= -64.0)
                     val match = localWakeEngine.processFrame(frame.samples, frame.samples.size, wakeAudioActive, now)
+                    val dbg = localWakeEngine.latestDebug
+                    if (dbg.gateState != lastWakeDebugGate || dbg.heardText != lastWakeDebugHeard || now - lastWakeDebugUiPushMs >= 150L) {
+                        lastWakeDebugGate = dbg.gateState
+                        lastWakeDebugHeard = dbg.heardText
+                        lastWakeDebugUiPushMs = now
+                        _state.update { it.copy(wakeDebug = dbg) }
+                    }
                     if (match != null) {
                         consecutiveSpeechFrames = 0
                         currentTurnFromFollowUp = false
@@ -864,7 +1054,16 @@ class TurnStateMachine(
                         currentPartialText = ""
                         utteranceDurationMs = 0L
                         silenceAccumulatorMs = 0L
+                        foregroundSilenceMs = 0L
                         consecutivePeakVadFrames = 5
+                        primarySpeakerId = null
+                        consecutiveForeignSpeakerSegments = 0
+                        lastNormalizedPrimaryText = ""
+                        lastPrimaryTranscriptUpdateMs = now
+                        voiceprintCheckFrames = 0
+                        voiceprintRejectedLastWindow = false
+                        foregroundGate.reset()
+                        foregroundGate.seedFromRmsDbfs(frame.rmsDbfs)
                         speechTailRing.clear()
                         _state.update { it.copy(liveTranscript = "", routingReason = "wake:${match.keyword}") }
                         setPhase(ConversationPhase.SPEAKING)
@@ -911,7 +1110,16 @@ class TurnStateMachine(
                         consecutiveSpeechFrames = 0
                         utteranceDurationMs = 0L
                         silenceAccumulatorMs = 0L
+                        foregroundSilenceMs = 0L
                         consecutivePeakVadFrames = 0
+                        primarySpeakerId = null
+                        consecutiveForeignSpeakerSegments = 0
+                        lastNormalizedPrimaryText = ""
+                        lastPrimaryTranscriptUpdateMs = now
+                        voiceprintCheckFrames = 0
+                        voiceprintRejectedLastWindow = false
+                        foregroundGate.reset()
+                        foregroundGate.seedFromRmsDbfs(frame.rmsDbfs)
                         currentTurnFromFollowUp = !pendingPostWakeCommand
                         turnConfirmedByLocalWake = pendingPostWakeCommand
                         pendingPostWakeCommand = false
@@ -933,13 +1141,34 @@ class TurnStateMachine(
                 streamFrameToStt(frame.samples)
                 speechTailRing.push(frame.samples)
 
-                if (frame.vadSpeech || frame.snrDb >= 2.8) {
-                    silenceAccumulatorMs = 0L
-                    if (frame.vadSpeech || frame.snrDb >= 2.8) {
-                        consecutivePeakVadFrames++
+                foregroundGate.observeDuringOnset(frame, utteranceDurationMs)
+                var isPrimary = foregroundGate.isPrimarySpeakerFrame(frame)
+                if (isPrimary && _state.value.voiceprintEnabled && speakerVerifier.isEnrolled() && utteranceDurationMs >= 800L) {
+                    voiceprintCheckFrames++
+                    if (voiceprintCheckFrames >= 15) {
+                        voiceprintCheckFrames = 0
+                        val win = speechTailRing.peekLatest(16_000)
+                        if (win.size >= SpeakerVerifier.MIN_SAMPLES) {
+                            val (matched, sim) = speakerVerifier.verify(win)
+                            voiceprintRejectedLastWindow = !matched
+                            if (!matched) {
+                                Log.i(PipelineConfig.LOG_TAG, "[Voiceprint] Rejected nearby non-owner speaker (sim=${"%.2f".format(sim)})")
+                            }
+                        }
+                    }
+                    if (voiceprintRejectedLastWindow) {
+                        isPrimary = false
                     }
                 } else {
+                    voiceprintRejectedLastWindow = false
+                }
+                if (isPrimary) {
+                    silenceAccumulatorMs = 0L
+                    foregroundSilenceMs = 0L
+                    consecutivePeakVadFrames++
+                } else {
                     silenceAccumulatorMs += PipelineConfig.FRAME_DURATION_MS
+                    foregroundSilenceMs += PipelineConfig.FRAME_DURATION_MS
                 }
 
                 if (utteranceDurationMs > PipelineConfig.LOW_CONFIDENCE_DRIFT_GUARD_MS && consecutivePeakVadFrames < 8) {
@@ -950,13 +1179,42 @@ class TurnStateMachine(
                     return
                 }
 
-                if (utteranceDurationMs >= PipelineConfig.MAX_UTTERANCE_MS) {
+                val afterWakeNow = (stripWakeWordIfPresent(currentPartialText) ?: currentPartialText).trim()
+                val afterWakeWords = afterWakeNow.split(Regex("\\s+")).count { it.isNotBlank() }
+                val isLongSpeech = afterWakeWords >= PipelineConfig.LONG_SPEECH_WORD_THRESHOLD
+                if (afterWakeWords >= 2 && lastPrimaryTranscriptUpdateMs > 0L) {
+                    val stalledMs = now - lastPrimaryTranscriptUpdateMs
+                    val minHighConfSilMs = if (isLongSpeech) {
+                        PipelineConfig.LONG_SPEECH_MIN_SILENCE_MS
+                    } else {
+                        PipelineConfig.FLUX_EOT_MIN_FOREGROUND_SILENCE_MS
+                    }
+                    val minWatchdogStallMs = if (isLongSpeech) 2200L else PipelineConfig.TRANSCRIPT_STALL_COMMIT_MS
+                    val minWatchdogSilMs = if (isLongSpeech) PipelineConfig.LONG_SPEECH_MIN_SILENCE_MS else 350L
+                    if (stalledMs >= PipelineConfig.TRANSCRIPT_STALL_HIGH_CONF_COMMIT_MS &&
+                        foregroundSilenceMs >= minHighConfSilMs &&
+                        smartTurn.evaluatePause(ShortArray(0), afterWakeNow).completionProbability >= 0.80
+                    ) {
+                        Log.i(PipelineConfig.LOG_TAG, "[EoT:StallHighConf] stalled=${stalledMs}ms fgSil=${foregroundSilenceMs}ms -> committing")
+                        commitCurrentCommand()
+                        return
+                    }
+                    if (stalledMs >= minWatchdogStallMs && foregroundSilenceMs >= minWatchdogSilMs) {
+                        Log.i(PipelineConfig.LOG_TAG, "[EoT:StallWatchdog] stalled=${stalledMs}ms fgSil=${foregroundSilenceMs}ms -> committing")
+                        commitCurrentCommand()
+                        return
+                    }
+                }
+
+                if ((utteranceDurationMs >= PipelineConfig.MAX_UTTERANCE_MS && (now - lastPrimaryTranscriptUpdateMs) >= 1500L) ||
+                    utteranceDurationMs >= PipelineConfig.MAX_UTTERANCE_ACTIVE_GROWTH_MS
+                ) {
                     commitCurrentCommand()
                     return
                 }
 
                 if (silenceAccumulatorMs >= PipelineConfig.PAUSE_EVAL_TRIGGER_MS) {
-                    val afterWake = (stripWakeWordIfPresent(currentPartialText) ?: currentPartialText).trim()
+                    val afterWake = afterWakeNow
                     if (afterWake.isBlank() && currentPartialText.isNotBlank()) {
                         playWakeCueOnce()
                         closeSttTurnIfOpen()
@@ -968,11 +1226,12 @@ class TurnStateMachine(
                     }
                     val tailSnap = speechTailRing.snapshotAndClear()
                     val eval = smartTurn.evaluatePause(tailSnap, afterWake)
-                    dynamicWaitTargetMs = eval.recommendedWaitMs
+                    dynamicWaitTargetMs = eval.recommendedWaitMs +
+                        if (isLongSpeech) PipelineConfig.LONG_SPEECH_PAUSE_BONUS_MS else 0L
                     consecutiveSpeechFrames = 0
                     Log.i(
                         PipelineConfig.LOG_TAG,
-                        "[EoT:PAUSE_WAIT] P=${"%.2f".format(eval.completionProbability)} target=${dynamicWaitTargetMs}ms (${eval.reason})"
+                        "[EoT:PAUSE_WAIT] P=${"%.2f".format(eval.completionProbability)} target=${dynamicWaitTargetMs}ms (${eval.reason}, long=$isLongSpeech)"
                     )
                     setPhase(ConversationPhase.PAUSE_WAIT)
                 }
@@ -980,18 +1239,21 @@ class TurnStateMachine(
 
             ConversationPhase.PAUSE_WAIT -> {
                 streamFrameToStt(frame.samples)
-                if (frame.vadSpeech || frame.snrDb >= 2.8) {
+                val isPrimary = foregroundGate.isPrimarySpeakerFrame(frame)
+                if (isPrimary) {
                     consecutiveSpeechFrames++
-                    if (frame.vadSpeech || consecutiveSpeechFrames >= 2) {
+                    if (consecutiveSpeechFrames >= PipelineConfig.PAUSE_RESUME_CONSECUTIVE_FRAMES) {
                         consecutiveSpeechFrames = 0
                         silenceAccumulatorMs = 0L
-                        Log.i(PipelineConfig.LOG_TAG, "[EoT] User resumed speaking -> back to SPEAKING")
+                        foregroundSilenceMs = 0L
+                        Log.i(PipelineConfig.LOG_TAG, "[EoT] Primary speaker resumed -> back to SPEAKING")
                         setPhase(ConversationPhase.SPEAKING)
                         return
                     }
                 } else {
                     consecutiveSpeechFrames = 0
                     silenceAccumulatorMs += PipelineConfig.FRAME_DURATION_MS
+                    foregroundSilenceMs += PipelineConfig.FRAME_DURATION_MS
                 }
 
                 if (silenceAccumulatorMs >= dynamicWaitTargetMs) {
@@ -1043,6 +1305,9 @@ class TurnStateMachine(
 
         val preRoll = sourceRing.snapshotAndClear()
         if (preRoll.isNotEmpty()) {
+            if (sourceRing === preRollRing) {
+                foregroundGate.seedFromSamples(preRoll)
+            }
             pendingSttFrames.offer(preRoll)
         }
         pendingSttFrames.offer(currentFrame.copyOf())
@@ -1172,7 +1437,9 @@ class TurnStateMachine(
             val wordCount = normCombined.split(' ').count { it.isNotBlank() }
             val notEcho = !VoiceCommandFilters.isLikelySelfEcho(combined, spokenWindow)
             val notFiller = !VoiceCommandFilters.isLowValueFollowUpNoise(combined, assistantAskedQuestion = false)
+            val smartBargeAllowed = cachedHeadsetConnected || !audioPlayer.isActivelyOutputtingAudio()
             if (phase == ConversationPhase.SPEAKING_REPLY &&
+                smartBargeAllowed &&
                 notEcho && notFiller &&
                 (isFinal || wordCount >= 2) &&
                 !normCombined.equals(lastBargeInCheckedText, ignoreCase = true)
@@ -1184,14 +1451,18 @@ class TurnStateMachine(
                         delay(260L)
                         val coalesced = latestBargeInText.ifBlank { combined.trim() }
                         val coalescedNorm = VoiceCommandFilters.normalizeText(coalesced)
-                        if (coalescedNorm.isBlank() || coalescedNorm.equals(lastBargeInCheckedText, ignoreCase = true)) {
+                        val freshSpokenAfterDelay = "$activeSpokenTtsText ${_state.value.assistantReply}".trim()
+                        if (coalescedNorm.isBlank() ||
+                            coalescedNorm.equals(lastBargeInCheckedText, ignoreCase = true) ||
+                            VoiceCommandFilters.isLikelySelfEcho(coalesced, freshSpokenAfterDelay)
+                        ) {
                             return@launch
                         }
                         lastBargeInCheckedText = coalescedNorm
                         val activePkg = SaraAccessibilityService.instance?.currentPackageName().orEmpty()
                         val bDecision = llmRouter.decideMidSpeechInterruption(
                             heardText = coalesced,
-                            assistantSpokenText = spokenSnapshot,
+                            assistantSpokenText = freshSpokenAfterDelay,
                             activePackage = activePkg
                         )
                         if (!bDecision.shouldInterrupt) {
@@ -1204,6 +1475,11 @@ class TurnStateMachine(
                                 return@synchronized
                             }
                             val finalInterruptText = latestBargeInText.ifBlank { coalesced }
+                            val freshSpokenNow = "$activeSpokenTtsText ${_state.value.assistantReply}".trim()
+                            if (VoiceCommandFilters.isLikelySelfEcho(finalInterruptText, freshSpokenNow)) {
+                                Log.d(PipelineConfig.LOG_TAG, "[Barge-In:Smart] Blocked late self-echo: '$finalInterruptText'")
+                                return@synchronized
+                            }
                             val userStillSpeaking = bargeInSilenceMs < 400L && sttTurnOpen
                             bargeInProbeOpen = false
                             bargeInSpeechFrames = 0
@@ -1365,6 +1641,11 @@ class TurnStateMachine(
             }
         } else if (phase == ConversationPhase.SPEAKING || phase == ConversationPhase.PAUSE_WAIT) {
             val cleaned = stripWakeWordIfPresent(combined) ?: combined
+            val normCleaned = VoiceCommandFilters.normalizeText(cleaned)
+            if (normCleaned.isNotBlank() && normCleaned != lastNormalizedPrimaryText) {
+                lastNormalizedPrimaryText = normCleaned
+                lastPrimaryTranscriptUpdateMs = System.currentTimeMillis()
+            }
             _state.update { it.copy(liveTranscript = cleaned) }
         }
     }
@@ -1393,6 +1674,12 @@ class TurnStateMachine(
         }
 
         val resolvedText = currentPartialText.ifBlank { clean }
+        val resolvedAfterWake = (stripWakeWordIfPresent(resolvedText) ?: resolvedText).trim()
+        val resolvedNorm = VoiceCommandFilters.normalizeText(resolvedAfterWake)
+        if (resolvedNorm.isNotBlank() && resolvedNorm != lastNormalizedPrimaryText) {
+            lastNormalizedPrimaryText = resolvedNorm
+            lastPrimaryTranscriptUpdateMs = System.currentTimeMillis()
+        }
         if (stripWakeWordIfPresent(clean) != null || stripWakeWordIfPresent(resolvedText) != null) {
             wakeConfirmedBySttFinal = true
         }
@@ -1433,16 +1720,76 @@ class TurnStateMachine(
         handleIncomingFinal(text)
         val phase = _state.value.phase
         if ((phase == ConversationPhase.SPEAKING || phase == ConversationPhase.PAUSE_WAIT) &&
-            confidence >= 0.85 &&
-            silenceAccumulatorMs >= PipelineConfig.PAUSE_EVAL_TRIGGER_MS &&
+            confidence >= 0.80 &&
+            foregroundSilenceMs >= PipelineConfig.FLUX_EOT_MIN_FOREGROUND_SILENCE_MS &&
             text.isNotBlank()
         ) {
             val combined = currentPartialText.ifBlank { text }.trim()
             val afterWake = (stripWakeWordIfPresent(combined) ?: combined).trim()
             if (afterWake.isNotBlank()) {
-                Log.i(PipelineConfig.LOG_TAG, "[Flux:EndOfTurn] conf=${"%.2f".format(confidence)} sil=${silenceAccumulatorMs}ms -> committing turn")
+                Log.i(PipelineConfig.LOG_TAG, "[Flux:EndOfTurn] conf=${"%.2f".format(confidence)} fgSil=${foregroundSilenceMs}ms -> committing turn")
                 commitCurrentCommand()
             }
+        }
+    }
+
+    private fun handleIncomingSpeechEnd() {
+        val phase = _state.value.phase
+        if (phase != ConversationPhase.SPEAKING && phase != ConversationPhase.PAUSE_WAIT) return
+        val combined = currentPartialText.trim()
+        val afterWake = (stripWakeWordIfPresent(combined) ?: combined).trim()
+        val words = afterWake.split(Regex("\\s+")).count { it.isNotBlank() }
+        val minSilMs = if (words >= PipelineConfig.LONG_SPEECH_WORD_THRESHOLD) {
+            PipelineConfig.LONG_SPEECH_MIN_SILENCE_MS
+        } else {
+            PipelineConfig.FLUX_EOT_MIN_FOREGROUND_SILENCE_MS
+        }
+        if (words >= 2 && foregroundSilenceMs >= minSilMs) {
+            val eval = smartTurn.evaluatePause(ShortArray(0), afterWake)
+            if (eval.completionProbability >= 0.80) {
+                Log.i(PipelineConfig.LOG_TAG, "[STT:SpeechEnd] P=${"%.2f".format(eval.completionProbability)} fgSil=${foregroundSilenceMs}ms -> committing turn")
+                commitCurrentCommand()
+            }
+        }
+    }
+
+    private fun handleIncomingSpeakerSegment(ev: SttEvent.SpeakerSegment) {
+        val spk = ev.speakerId ?: return
+        val phase = _state.value.phase
+        if (phase != ConversationPhase.SPEAKING && phase != ConversationPhase.PAUSE_WAIT) return
+        if (primarySpeakerId == null) {
+            primarySpeakerId = spk
+            consecutiveForeignSpeakerSegments = 0
+            Log.d(PipelineConfig.LOG_TAG, "[Diarize] Locked primarySpeakerId=$spk")
+            return
+        }
+        if (spk == primarySpeakerId) {
+            consecutiveForeignSpeakerSegments = 0
+            return
+        }
+        consecutiveForeignSpeakerSegments++
+        if (consecutiveForeignSpeakerSegments < 2) {
+            return
+        }
+        val combined = currentPartialText.trim()
+        val afterWake = (stripWakeWordIfPresent(combined) ?: combined).trim()
+        val words = afterWake.split(Regex("\\s+")).count { it.isNotBlank() }
+        if (words >= 2) {
+            val eval = smartTurn.evaluatePause(ShortArray(0), afterWake)
+            if (eval.completionProbability >= 0.65) {
+                Log.i(PipelineConfig.LOG_TAG, "[EoT:SpeakerSwitch] primary=$primarySpeakerId foreign=$spk -> committing primary command")
+                commitCurrentCommand()
+            }
+        }
+    }
+
+    private fun handleIncomingEagerEndOfTurn(text: String, confidence: Double) {
+        val phase = _state.value.phase
+        if ((phase == ConversationPhase.SPEAKING || phase == ConversationPhase.PAUSE_WAIT) &&
+            confidence >= 0.60 &&
+            text.isNotBlank()
+        ) {
+            Log.d(PipelineConfig.LOG_TAG, "[Flux:EagerEoT] conf=${"%.2f".format(confidence)} text='${text.take(60)}'")
         }
     }
 
@@ -1649,9 +1996,13 @@ class TurnStateMachine(
                         fishClient.startSession(latencyMode = "balanced")
                     }
                     val toolOut = withContext(Dispatchers.IO) {
+                        val mergedArgs = buildJsonObject {
+                            put("action", fastPath.action)
+                            fastPath.extraArgs.forEach { (k, v) -> put(k, v) }
+                        }
                         toolRegistry.executeTool(
                             name = fastPath.toolName,
-                            args = buildJsonObject { put("action", fastPath.action) },
+                            args = mergedArgs,
                             userSpokenText = userText
                         )
                     }
@@ -1762,7 +2113,7 @@ class TurnStateMachine(
                     latencyMs = decision.latencyMs
                 )
 
-                val targetLabel = if (decision.target.name.contains("GEMINI")) "Gemini" else "Mercury 3"
+                val targetLabel = "Gemini 4 Hydrogen (${decision.reasoningEffort})"
                 _state.update {
                     it.copy(
                         activeModelBadge = "$targetLabel (${decision.selectedTools.size} tools)",
@@ -1776,6 +2127,8 @@ class TurnStateMachine(
                 var actualModelUsed = SecretsProvider.inceptionChatModel()
                 var firstClauseSent = false
                 var ackSpeechSpoken = ""
+                var firstTokenAtMs = 0L
+                var firstTtsClauseAtMs = 0L
 
                 // 4. Phase A Dynamic AI-Generated Acknowledgment & Optional Pre-Attached Vision Image
                 val effectiveDecision = if (!attachedImageBase64.isNullOrBlank()) {
@@ -1875,6 +2228,7 @@ class TurnStateMachine(
                             Log.i(PipelineConfig.LOG_TAG, "[Turn] LLM flagged wake-free follow-up as [IGNORE_NOISE]: '$userText'")
                         }
                         is LlmStreamEvent.TextDelta -> {
+                            if (firstTokenAtMs == 0L) firstTokenAtMs = System.currentTimeMillis()
                             ensureUserTurnRecorded()
                             if (!phaseBStarted) {
                                 ackMutex.withLock {
@@ -1920,6 +2274,7 @@ class TurnStateMachine(
                                             firstClauseSent = true
                                             setPhase(ConversationPhase.SPEAKING_REPLY)
                                         }
+                                        if (firstTtsClauseAtMs == 0L) firstTtsClauseAtMs = System.currentTimeMillis()
                                         activeSpokenTtsText = "$activeSpokenTtsText $c".trim()
                                         fishClient.sendTextClause(c)
                                     }
@@ -2006,13 +2361,24 @@ class TurnStateMachine(
 
                 val savedAssistantText = phaseBReply.toString().trim()
                 val totalMs = System.currentTimeMillis() - tTurnStart
+                val ttftMs = if (firstTokenAtMs > 0L) (firstTokenAtMs - tTurnStart).coerceAtLeast(0L) else totalMs
+                val ttsFirstMs = if (firstTtsClauseAtMs > 0L) (firstTtsClauseAtMs - tTurnStart).coerceAtLeast(0L) else totalMs
+                ToolTraceLogger.recordTurnLatency(
+                    sessionId = activeSessionId,
+                    decideMs = decision.latencyMs,
+                    ttftMs = ttftMs,
+                    ttsFirstAudioMs = ttsFirstMs,
+                    totalMs = totalMs,
+                    executedToolsCount = executedToolNames.size,
+                    modelUsed = actualModelUsed
+                )
                 Log.i(
                     PipelineConfig.LOG_TAG,
-                    "[Turn] Complete (${totalMs}ms, Decide=${decision.latencyMs}ms, selected=${decision.selectedTools}, executed=$executedToolNames, model=$actualModelUsed): $savedAssistantText"
+                    "[Turn] Complete (${totalMs}ms, Decide=${decision.latencyMs}ms, TTFT=${ttftMs}ms, TTS=${ttsFirstMs}ms, selected=${decision.selectedTools}, executed=$executedToolNames, model=$actualModelUsed): $savedAssistantText"
                 )
                 _state.update {
                     it.copy(
-                        lastLatencySummary = "Turn=${totalMs}ms | Decide=${decision.latencyMs}ms (${executedToolNames.size} exec) | Ctx=${ctxWindow.estimatedTokens}tok | $actualModelUsed"
+                        lastLatencySummary = "Decide=${decision.latencyMs}ms | TTFT=${ttftMs}ms | TTS=${ttsFirstMs}ms | Total=${totalMs}ms | $actualModelUsed"
                     )
                 }
 

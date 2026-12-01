@@ -30,6 +30,18 @@ class PreRollRingBuffer(
     }
 
     @Synchronized
+    fun peekLatest(maxSamples: Int): ShortArray {
+        if (count == 0 || maxSamples <= 0) return ShortArray(0)
+        val take = minOf(count, maxSamples)
+        val out = ShortArray(take)
+        val start = (writePos - take + capacitySamples) % capacitySamples
+        for (i in 0 until take) {
+            out[i] = buffer[(start + i) % capacitySamples]
+        }
+        return out
+    }
+
+    @Synchronized
     fun clear() {
         count = 0
         writePos = 0

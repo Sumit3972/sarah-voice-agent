@@ -24,6 +24,8 @@ import com.voiceagent.R
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.orchestrator.ConversationPhase
 import com.voiceagent.orchestrator.SarahRuntime
+import com.voiceagent.ui.FloatingOverlayController
+import com.voiceagent.ui.FloatingOverlayCoordinator
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -35,6 +37,7 @@ class VoiceCaptureForegroundService : LifecycleService() {
         const val ACTION_START_OR_RESTORE = "com.voiceagent.ACTION_START_OR_RESTORE"
         const val ACTION_TOGGLE_MUTE = "com.voiceagent.ACTION_TOGGLE_MUTE"
         const val ACTION_TRIGGER_WAKE = "com.voiceagent.ACTION_TRIGGER_WAKE"
+        const val ACTION_SHOW_OVERLAY = "com.voiceagent.ACTION_SHOW_OVERLAY"
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -63,12 +66,15 @@ class VoiceCaptureForegroundService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var runtime: SarahRuntime
+    private var overlayController: FloatingOverlayController? = null
 
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
         runtime = SarahRuntime.get(this)
         createNotificationChannel()
+        FloatingOverlayCoordinator.init(this)
+        overlayController = FloatingOverlayController(this, runtime).also { it.start() }
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SarahVoice::AudioEngineLock").apply {
@@ -107,6 +113,7 @@ class VoiceCaptureForegroundService : LifecycleService() {
         when (intent?.action) {
             ACTION_TOGGLE_MUTE -> runtime.stateMachine.toggleMute()
             ACTION_TRIGGER_WAKE -> runtime.stateMachine.triggerManualWake()
+            ACTION_SHOW_OVERLAY -> FloatingOverlayCoordinator.restoreIfDismissed()
             else -> {
                 if (hasMicPermission()) {
                     runtime.stateMachine.startAudioLoop()
@@ -162,6 +169,8 @@ class VoiceCaptureForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         isServiceRunning = false
+        overlayController?.stop()
+        overlayController = null
         val currentPhase = runCatching { runtime.stateMachine.state.value.phase }.getOrNull()
         if (currentPhase != ConversationPhase.STOPPED && hasMicPermission()) {
             scheduleRecoveryBurst()
