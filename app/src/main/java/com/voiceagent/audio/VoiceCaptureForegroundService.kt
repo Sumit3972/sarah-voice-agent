@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -178,6 +179,11 @@ class VoiceCaptureForegroundService : LifecycleService() {
         runCatching { wakeLock?.release() }
         wakeLock = null
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlayController?.onConfigurationChanged(newConfig)
     }
 
     private fun hasMicPermission(): Boolean {

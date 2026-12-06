@@ -4,6 +4,7 @@ import android.util.Log
 import com.voiceagent.audio.LowLatencyAudioPlayer
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.SecretsProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -45,8 +46,14 @@ class FishAudioLiveWsClient(
     private var webSocket: WebSocket? = null
     private val sessionActive = AtomicBoolean(false)
     private var startTimeMs = 0L
+    @Volatile
+    private var lastProgressAtMs = 0L
+    @Volatile
+    private var sentAnyTextInSession = false
     private var firstAudioLogged = false
     private var completionDeferred: CompletableDeferred<Unit>? = null
+
+    fun isSessionActive(): Boolean = sessionActive.get() && webSocket != null
 
     suspend fun verifyVoiceModel(voiceId: String = SecretsProvider.fishAudioVoiceId()): FishVoiceMetadata? =
         withContext(Dispatchers.IO) {
@@ -81,6 +88,8 @@ class FishAudioLiveWsClient(
             val finishSignal = CompletableDeferred<Unit>()
             completionDeferred = finishSignal
             startTimeMs = System.currentTimeMillis()
+            lastProgressAtMs = startTimeMs
+            sentAnyTextInSession = false
             firstAudioLogged = false
 
             val req = Request.Builder()
@@ -134,7 +143,12 @@ class FishAudioLiveWsClient(
                 }
             })
 
-            val opened = withTimeoutOrNull(5000L) { openDeferred.await() } ?: false
+            val opened = try {
+                withTimeoutOrNull(5000L) { openDeferred.await() } ?: false
+            } catch (ce: CancellationException) {
+                abortNow()
+                throw ce
+            }
             if (opened) return true
             abortNow()
         }
@@ -143,19 +157,52 @@ class FishAudioLiveWsClient(
 
     fun sendTextClause(clause: String) {
         if (!sessionActive.get() || clause.isBlank()) return
+        sentAnyTextInSession = true
+        lastProgressAtMs = System.currentTimeMillis()
         val packed = packTextFrame(clause)
         webSocket?.send(packed.toByteString())
         val flushPacked = packSimpleEvent("flush")
         webSocket?.send(flushPacked.toByteString())
     }
 
-    suspend fun finishAndAwaitPlayback(timeoutMs: Long = 30_000L) {
-        if (!sessionActive.get()) return
-        try {
-            webSocket?.send(packSimpleEvent("stop").toByteString())
-        } catch (_: Exception) {}
-        withTimeoutOrNull(timeoutMs) {
-            completionDeferred?.await()
+    suspend fun finishAndAwaitPlayback(stallTimeoutMs: Long = 5_800L, maxTotalTimeoutMs: Long = 45_000L) {
+        if (!sentAnyTextInSession) {
+            sessionActive.set(false)
+            closeWebSocketOnly()
+            audioPlayer.abortImmediate()
+            completionDeferred?.complete(Unit)
+            return
+        }
+        if (sessionActive.get()) {
+            lastProgressAtMs = System.currentTimeMillis()
+            try {
+                webSocket?.send(packSimpleEvent("stop").toByteString())
+            } catch (_: Exception) {}
+            val finishSignal = completionDeferred
+            val waitStartMs = System.currentTimeMillis()
+            var stalled = false
+            while (sessionActive.get() && finishSignal != null && !finishSignal.isCompleted) {
+                val now = System.currentTimeMillis()
+                val stalledMs = now - lastProgressAtMs
+                val totalMs = now - waitStartMs
+                if (stalledMs >= stallTimeoutMs || totalMs >= maxTotalTimeoutMs) {
+                    Log.w(TAG, "Fish Audio playback watchdog cutoff (stalled=${stalledMs}ms, total=${totalMs}ms)")
+                    stalled = true
+                    break
+                }
+                val stepMs = minOf(
+                    250L,
+                    (stallTimeoutMs - stalledMs).coerceAtLeast(50L),
+                    (maxTotalTimeoutMs - totalMs).coerceAtLeast(50L)
+                )
+                withTimeoutOrNull(stepMs) {
+                    finishSignal.await()
+                }
+            }
+            sessionActive.set(false)
+            if (stalled) {
+                closeWebSocketOnly()
+            }
         }
         audioPlayer.drainAndStop()
         closeWebSocketOnly()
@@ -195,6 +242,7 @@ class FishAudioLiveWsClient(
                         }
                     }
                     if (audioBytes != null && audioBytes.isNotEmpty() && sessionActive.get()) {
+                        lastProgressAtMs = System.currentTimeMillis()
                         if (!firstAudioLogged) {
                             firstAudioLogged = true
                             Log.i(TAG, "Fish Audio TTFA=${System.currentTimeMillis() - startTimeMs}ms (first chunk=${audioBytes.size}B)")
@@ -213,6 +261,7 @@ class FishAudioLiveWsClient(
         }
 
         if (data.isNotEmpty() && sessionActive.get()) {
+            lastProgressAtMs = System.currentTimeMillis()
             audioPlayer.enqueuePcm(data)
         }
     }

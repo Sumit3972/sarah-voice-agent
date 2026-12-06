@@ -311,7 +311,7 @@ object SecretsProvider {
     }
 
     fun isFloatingOverlayAutoHideIdle(context: Context): Boolean =
-        prefs(context)?.getBoolean(KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE, false) ?: false
+        prefs(context)?.getBoolean(KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE, true) ?: true
 
     fun setFloatingOverlayAutoHideIdle(context: Context, autoHide: Boolean) {
         prefs(context)?.edit()?.putBoolean(KEY_FLOATING_OVERLAY_AUTO_HIDE_IDLE, autoHide)?.apply()

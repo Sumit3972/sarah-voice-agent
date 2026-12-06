@@ -40,7 +40,7 @@ data class AccountState(
     var geminiCooldownUntilMs: Long = 0L,
     var claudeCooldownUntilMs: Long = 0L,
     var geminiQuotaFraction: Double = 0.9,
-    var claudeQuotaFraction: Double = 1.0,
+    var claudeQuotaFraction: Double = -1.0,
     val mutex: Mutex = Mutex(),
     val inFlightCount: AtomicInteger = AtomicInteger(0)
 ) {
@@ -124,7 +124,11 @@ class OAuthAccountPool {
             email = acc.email,
             tier = acc.tierLabel,
             geminiPercent = (acc.geminiQuotaFraction * 100).toInt().coerceIn(0, 100),
-            claudePercent = (acc.claudeQuotaFraction * 100).toInt().coerceIn(0, 100),
+            claudePercent = if (acc.claudeQuotaFraction >= 0.0) {
+                (acc.claudeQuotaFraction * 100).toInt().coerceIn(0, 100)
+            } else {
+                -1
+            },
             refreshToken = acc.refreshToken
         )
     }
@@ -132,9 +136,13 @@ class OAuthAccountPool {
     fun quotaSummaryText(): String {
         val first = accounts.firstOrNull() ?: return "Account not set"
         val gPct = (first.geminiQuotaFraction * 100).toInt().coerceIn(0, 100)
-        val cPct = (first.claudeQuotaFraction * 100).toInt().coerceIn(0, 100)
         val extra = if (accounts.size > 1) " (+${accounts.size - 1})" else ""
-        return "${first.email} [${first.tierLabel}]$extra · Gemini $gPct% · Claude $cPct%"
+        val claudePart = if (first.claudeQuotaFraction >= 0.0) {
+            " · Claude ${(first.claudeQuotaFraction * 100).toInt().coerceIn(0, 100)}%"
+        } else {
+            ""
+        }
+        return "${first.email} [${first.tierLabel}]$extra · Hydrogen $gPct%$claudePart"
     }
 
     fun accountCount(): Int = accounts.size
@@ -286,6 +294,7 @@ class OAuthAccountPool {
 
     suspend fun syncAllQuotas() = withContext(Dispatchers.IO) {
         val snapshot = poolMutex.withLock { accounts.toList() }
+        var loggedAvailableModels = false
         for ((idx, acc) in snapshot.withIndex()) {
             runCatching {
                 val token = getAccessToken(acc)
@@ -303,6 +312,10 @@ class OAuthAccountPool {
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                     val obj = json.parseToJsonElement(resp.body.string()).jsonObject
                     val models = obj["models"]?.jsonObject ?: return@use
+                    if (!loggedAvailableModels) {
+                        loggedAvailableModels = true
+                        Log.i(PipelineConfig.LOG_TAG, "[OAuthPool] fetchAvailableModels keys=${models.keys.sorted()}")
+                    }
                     val qHydrogen = models[MODEL_GEMINI_4_HYDROGEN]?.jsonObject
                         ?.get("quotaInfo")?.jsonObject
                         ?.get("remainingFraction")?.jsonPrimitive?.doubleOrNull
@@ -322,12 +335,15 @@ class OAuthAccountPool {
                     if (qHydrogen != null || q38High != null || q38 != null || q3 != null) {
                         acc.geminiQuotaFraction = qHydrogen ?: q38High ?: q38 ?: q3 ?: acc.geminiQuotaFraction
                     }
-                    if (qClaude != null) {
-                        acc.claudeQuotaFraction = qClaude
+                    acc.claudeQuotaFraction = qClaude ?: -1.0
+                    val claudeStr = if (acc.claudeQuotaFraction >= 0.0) {
+                        "${"%.1f".format(acc.claudeQuotaFraction * 100)}%"
+                    } else {
+                        "N/A"
                     }
                     Log.i(
                         PipelineConfig.LOG_TAG,
-                        "[OAuthPool] [${idx + 1}] ${acc.email}: Gemini=${"%.1f".format(acc.geminiQuotaFraction * 100)}% | Claude=${"%.1f".format(acc.claudeQuotaFraction * 100)}%"
+                        "[OAuthPool] [${idx + 1}] ${acc.email}: Gemini=${"%.1f".format(acc.geminiQuotaFraction * 100)}% | Claude=$claudeStr"
                     )
                 }
             }.onFailure {

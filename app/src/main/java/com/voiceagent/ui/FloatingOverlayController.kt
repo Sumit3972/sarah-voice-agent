@@ -2,12 +2,14 @@ package com.voiceagent.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -23,17 +25,23 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -56,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -122,13 +131,21 @@ object FloatingOverlayLogic {
         autoHideWhenIdle: Boolean,
         phase: ConversationPhase,
         activeAutonomousCount: Int,
-        hasPendingConfirmation: Boolean
+        hasPendingConfirmation: Boolean,
+        callPaused: Boolean = false,
+        withinPostTurnGrace: Boolean = false,
+        userExpandedCard: Boolean = false,
+        landscapeOrFullscreen: Boolean = false
     ): Boolean {
-        if (!enabled || !hasPermission || appInForeground || temporarilyDismissed) {
+        if (!enabled || !hasPermission || appInForeground || temporarilyDismissed || callPaused || landscapeOrFullscreen) {
             return false
         }
         if (autoHideWhenIdle) {
-            return isActivePhase(phase) || activeAutonomousCount > 0 || hasPendingConfirmation
+            return isActivePhase(phase) ||
+                activeAutonomousCount > 0 ||
+                hasPendingConfirmation ||
+                withinPostTurnGrace ||
+                userExpandedCard
         }
         return true
     }
@@ -172,7 +189,7 @@ object FloatingOverlayCoordinator {
     private val _overlayEnabled = MutableStateFlow(true)
     val overlayEnabled = _overlayEnabled.asStateFlow()
 
-    private val _autoHideIdle = MutableStateFlow(false)
+    private val _autoHideIdle = MutableStateFlow(true)
     val autoHideIdle = _autoHideIdle.asStateFlow()
 
     private val _isDarkTheme = MutableStateFlow(false)
@@ -264,7 +281,15 @@ private data class OverlayUiState(
     val snapshot: PipelineUiSnapshot = PipelineUiSnapshot(),
     val activeTasks: List<AutonomousTaskEntity> = emptyList(),
     val mode: OverlayDisplayMode = OverlayDisplayMode.BUBBLE,
-    val darkTheme: Boolean = false
+    val darkTheme: Boolean = false,
+    val geometry: CutoutGeometry = CutoutGeometryResolver.resolveFromMetrics(
+        screenWidthPx = 1080,
+        screenHeightPx = 2400,
+        density = 3f,
+        isLandscape = false,
+        statusBarTopPx = 96,
+        topCutoutRects = emptyList()
+    )
 )
 
 private data class OverlayStateUpdate(
@@ -287,11 +312,15 @@ class FloatingOverlayController(
     private val userExpandedCard = MutableStateFlow(false)
     private val withinPostTurnGrace = MutableStateFlow(false)
     private val hasOverlayPermission = MutableStateFlow(Settings.canDrawOverlays(service))
+    private val cutoutGeometry = MutableStateFlow(CutoutGeometryResolver.resolve(service))
 
     private var collectorJob: Job? = null
     private var graceJob: Job? = null
+    private var collapseSettleJob: Job? = null
     private var lastPhase: ConversationPhase = ConversationPhase.STOPPED
     private var isOverlayAttached = false
+    private var currentWindowMode: OverlayDisplayMode? = null
+    private var lastAppliedGeometry: CutoutGeometry? = null
 
     @Volatile
     private var temporarilyHiddenForTap = false
@@ -300,6 +329,7 @@ class FloatingOverlayController(
         FloatingOverlayCoordinator.activeController = this
         FloatingOverlayCoordinator.init(service)
         hasOverlayPermission.value = Settings.canDrawOverlays(service)
+        cutoutGeometry.value = CutoutGeometryResolver.resolve(service)
 
         collectorJob?.cancel()
         collectorJob = stateCollectorScope.launch {
@@ -323,7 +353,8 @@ class FloatingOverlayController(
                 FloatingOverlayCoordinator.temporarilyDismissed,
                 userExpandedCard,
                 withinPostTurnGrace,
-                hasOverlayPermission
+                hasOverlayPermission,
+                cutoutGeometry
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 val snap = values[0] as PipelineUiSnapshot
@@ -337,6 +368,7 @@ class FloatingOverlayController(
                 val expanded = values[7] as Boolean
                 val inGrace = values[8] as Boolean
                 val permitted = values[9] as Boolean
+                val geo = values[10] as CutoutGeometry
 
                 val activeTasks = tasks.filter {
                     it.status == "ACTIVE" || it.status == "WAITING_UNLOCK"
@@ -344,14 +376,36 @@ class FloatingOverlayController(
 
                 val wasActive = FloatingOverlayLogic.isActivePhase(lastPhase)
                 val nowActive = FloatingOverlayLogic.isActivePhase(snap.phase)
-                if (nowActive && lastPhase != snap.phase) {
+                if (!wasActive && nowActive) {
                     FloatingOverlayCoordinator.restoreIfDismissed()
                 }
                 if (snap.pendingConfirmation != null) {
                     FloatingOverlayCoordinator.restoreIfDismissed()
                 }
-                if (wasActive && !nowActive && snap.phase == ConversationPhase.IDLE_STANDBY) {
-                    triggerPostTurnGrace()
+
+                val returningToIdle = wasActive && !nowActive && snap.phase == ConversationPhase.IDLE_STANDBY
+                var effectiveGrace = inGrace
+                var effectiveExpanded = expanded
+                if (snap.callPaused) {
+                    if (expanded) userExpandedCard.value = false
+                    effectiveExpanded = false
+                    clearPostTurnGrace()
+                    effectiveGrace = false
+                } else if (returningToIdle) {
+                    if (expanded) userExpandedCard.value = false
+                    effectiveExpanded = false
+                    val stoppedOrIgnored = snap.routingReason == "stopped" ||
+                        snap.routingReason == "voice stop" ||
+                        snap.routingReason == "ignored_noise"
+                    val hasTurnOutput = snap.assistantReply.isNotBlank() || snap.recentActionSteps.isNotEmpty()
+                    val finishedTurn = (lastPhase == ConversationPhase.THINKING || lastPhase == ConversationPhase.SPEAKING_REPLY) && hasTurnOutput
+                    if (!stoppedOrIgnored && finishedTurn) {
+                        triggerPostTurnGrace()
+                        effectiveGrace = true
+                    } else {
+                        clearPostTurnGrace()
+                        effectiveGrace = false
+                    }
                 }
                 lastPhase = snap.phase
 
@@ -363,15 +417,19 @@ class FloatingOverlayController(
                     autoHideWhenIdle = autoHideIdle,
                     phase = snap.phase,
                     activeAutonomousCount = activeTasks.size,
-                    hasPendingConfirmation = snap.pendingConfirmation != null
+                    hasPendingConfirmation = snap.pendingConfirmation != null,
+                    callPaused = snap.callPaused,
+                    withinPostTurnGrace = effectiveGrace,
+                    userExpandedCard = effectiveExpanded,
+                    landscapeOrFullscreen = geo.shouldHide
                 )
 
                 val mode = FloatingOverlayLogic.resolveOverlayMode(
-                    userExpandedCard = expanded,
+                    userExpandedCard = effectiveExpanded,
                     phase = snap.phase,
                     activeAutonomousCount = activeTasks.size,
                     hasPendingConfirmation = snap.pendingConfirmation != null,
-                    withinPostTurnGrace = inGrace
+                    withinPostTurnGrace = effectiveGrace
                 )
 
                 OverlayStateUpdate(
@@ -380,16 +438,20 @@ class FloatingOverlayController(
                         snapshot = snap,
                         activeTasks = activeTasks,
                         mode = mode,
-                        darkTheme = darkTheme
+                        darkTheme = darkTheme,
+                        geometry = geo
                     )
                 )
             }.collect { update ->
-                uiState.value = update.uiState
                 withContext(Dispatchers.Main) {
-                    applyVisibility(update.show)
+                    applyOverlayUpdate(update)
                 }
             }
         }
+    }
+
+    fun onConfigurationChanged(newConfig: Configuration) {
+        cutoutGeometry.value = CutoutGeometryResolver.resolve(service, newConfig)
     }
 
     fun syncPermissionAndVisibilityNow() {
@@ -434,9 +496,18 @@ class FloatingOverlayController(
     fun stop() {
         collectorJob?.cancel()
         graceJob?.cancel()
+        collapseSettleJob?.cancel()
         FloatingOverlayCoordinator.activeController = null
         stateCollectorScope.launch(Dispatchers.Main.immediate) {
             detachOverlayViews()
+        }
+    }
+
+    private fun clearPostTurnGrace() {
+        graceJob?.cancel()
+        graceJob = null
+        if (withinPostTurnGrace.value) {
+            withinPostTurnGrace.value = false
         }
     }
 
@@ -444,53 +515,160 @@ class FloatingOverlayController(
         graceJob?.cancel()
         withinPostTurnGrace.value = true
         graceJob = stateCollectorScope.launch {
-            delay(2200L)
+            delay(2000L)
             withinPostTurnGrace.value = false
         }
     }
 
-    private fun applyVisibility(show: Boolean) {
-        if (!show) {
+    private fun modeRank(mode: OverlayDisplayMode): Int = when (mode) {
+        OverlayDisplayMode.BUBBLE -> 0
+        OverlayDisplayMode.PILL -> 1
+        OverlayDisplayMode.CARD -> 2
+    }
+
+    private fun applyOverlayUpdate(update: OverlayStateUpdate) {
+        if (!update.show) {
+            collapseSettleJob?.cancel()
+            collapseSettleJob = null
             userExpandedCard.value = false
+            uiState.value = update.uiState
             detachOverlayViews()
             return
         }
+        val targetMode = update.uiState.mode
+        val geo = update.uiState.geometry
         if (!isOverlayAttached) {
-            attachOverlayViews()
+            uiState.value = update.uiState
+            attachOverlayViews(targetMode, geo)
+        } else {
+            val prevMode = currentWindowMode ?: targetMode
+            val isExpanding = modeRank(targetMode) > modeRank(prevMode)
+            val isShrinking = modeRank(targetMode) < modeRank(prevMode)
+            when {
+                isExpanding -> {
+                    collapseSettleJob?.cancel()
+                    collapseSettleJob = null
+                    applyWindowBoundsForMode(targetMode, geo)
+                    uiState.value = update.uiState
+                }
+                isShrinking -> {
+                    uiState.value = update.uiState
+                    scheduleWindowShrinkAfterCollapse(targetMode)
+                }
+                else -> {
+                    uiState.value = update.uiState
+                    if (lastAppliedGeometry != geo) {
+                        applyWindowBoundsForMode(targetMode, geo)
+                    }
+                }
+            }
         }
         if (!temporarilyHiddenForTap && rootContainer?.visibility != View.VISIBLE) {
             rootContainer?.visibility = View.VISIBLE
         }
     }
 
-    private fun attachOverlayViews() {
+    private fun scheduleWindowShrinkAfterCollapse(targetMode: OverlayDisplayMode) {
+        collapseSettleJob?.cancel()
+        collapseSettleJob = stateCollectorScope.launch(Dispatchers.Main) {
+            delay(280L)
+            if (isOverlayAttached && uiState.value.mode == targetMode) {
+                applyWindowBoundsForMode(targetMode, cutoutGeometry.value)
+            }
+        }
+    }
+
+    private fun baseWindowFlags(watchOutsideTouch: Boolean): Int {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        if (watchOutsideTouch) {
+            flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        }
+        return flags
+    }
+
+    private fun configureLayoutParamsForMode(
+        params: WindowManager.LayoutParams,
+        mode: OverlayDisplayMode,
+        geo: CutoutGeometry
+    ) {
+        when (mode) {
+            OverlayDisplayMode.BUBBLE -> {
+                params.width = dpToPx(geo.bubbleWidthDp + 8)
+                params.height = dpToPx(geo.bubbleHeightDp + 8)
+                params.x = geo.horizontalOffsetPx
+                params.y = geo.bubbleTopYPx
+                params.flags = baseWindowFlags(watchOutsideTouch = false)
+            }
+            OverlayDisplayMode.PILL -> {
+                params.width = dpToPx(geo.pillWidthDp + 8)
+                params.height = dpToPx(76)
+                params.x = 0
+                params.y = geo.expandedTopYPx
+                params.flags = baseWindowFlags(watchOutsideTouch = true)
+            }
+            OverlayDisplayMode.CARD -> {
+                params.width = dpToPx(geo.cardWidthDp + 8)
+                params.height = dpToPx(440).coerceAtMost((geo.screenHeightPx * 0.72f).toInt().coerceAtLeast(dpToPx(240)))
+                params.x = 0
+                params.y = geo.expandedTopYPx
+                params.flags = baseWindowFlags(watchOutsideTouch = true)
+            }
+        }
+        params.gravity = when (geo.anchorGravity) {
+            IslandAnchorGravity.TOP_LEFT -> Gravity.TOP or Gravity.START
+            IslandAnchorGravity.TOP_RIGHT -> Gravity.TOP or Gravity.END
+            IslandAnchorGravity.TOP_CENTER -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            params.fitInsetsTypes = 0
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    private fun applyWindowBoundsForMode(mode: OverlayDisplayMode, geo: CutoutGeometry) {
+        val container = rootContainer ?: return
+        val params = overlayParams ?: return
+        configureLayoutParamsForMode(params, mode, geo)
+        currentWindowMode = mode
+        lastAppliedGeometry = geo
+        if (isOverlayAttached) {
+            runCatching { windowManager.updateViewLayout(container, params) }
+        }
+    }
+
+    private fun attachOverlayViews(initialMode: OverlayDisplayMode, initialGeo: CutoutGeometry) {
         if (isOverlayAttached) return
         runCatching {
             val owner = OverlayLifecycleOwner().also { it.onAttach() }
             lifecycleOwner = owner
 
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                dpToPx(initialGeo.bubbleWidthDp + 8),
+                dpToPx(initialGeo.bubbleHeightDp + 8),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                baseWindowFlags(watchOutsideTouch = false),
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                x = 0
-                y = dpToPx(6)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
+                configureLayoutParamsForMode(this, initialMode, initialGeo)
             }
             overlayParams = params
+            currentWindowMode = initialMode
+            lastAppliedGeometry = initialGeo
 
-            val container = FrameLayout(service)
+            val container = object : FrameLayout(service) {
+                override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                    if (ev.action == MotionEvent.ACTION_OUTSIDE && userExpandedCard.value) {
+                        userExpandedCard.value = false
+                    }
+                    return super.dispatchTouchEvent(ev)
+                }
+            }
             container.setViewTreeLifecycleOwner(owner)
             container.setViewTreeSavedStateRegistryOwner(owner)
             container.setViewTreeViewModelStoreOwner(owner)
@@ -537,15 +715,15 @@ class FloatingOverlayController(
             container.addView(
                 composeView,
                 FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
 
             rootContainer = container
             windowManager.addView(container, params)
             isOverlayAttached = true
-            Log.i(PipelineConfig.LOG_TAG, "[Overlay] Attached Dynamic Island overlay window")
+            Log.i(PipelineConfig.LOG_TAG, "[Overlay] Attached Dynamic Island overlay window (cutout=${initialGeo.type}, mode=$initialMode)")
         }.onFailure {
             Log.e(PipelineConfig.LOG_TAG, "[Overlay] Failed to attach Dynamic Island: ${it.message}", it)
             detachOverlayViews()
@@ -553,6 +731,8 @@ class FloatingOverlayController(
     }
 
     private fun detachOverlayViews() {
+        collapseSettleJob?.cancel()
+        collapseSettleJob = null
         val container = rootContainer
         if (isOverlayAttached && container != null) {
             runCatching { windowManager.removeViewImmediate(container) }
@@ -560,6 +740,8 @@ class FloatingOverlayController(
         }
         isOverlayAttached = false
         temporarilyHiddenForTap = false
+        currentWindowMode = null
+        lastAppliedGeometry = null
         rootContainer = null
         overlayParams = null
         lifecycleOwner?.onDestroy()
@@ -588,33 +770,25 @@ private fun DynamicIslandOverlayContent(
 ) {
     val palette = if (state.darkTheme) ObsidianDark else WarmAlabasterLight
     val mode = state.mode
+    val geo = state.geometry
     val isActive = FloatingOverlayLogic.isActivePhase(state.snapshot.phase)
 
     val morphSpring = spring<androidx.compose.ui.unit.Dp>(
-        dampingRatio = 0.88f,
-        stiffness = 420f
+        dampingRatio = 0.85f,
+        stiffness = 620f
     )
     val targetWidth by animateDpAsState(
         targetValue = when (mode) {
-            OverlayDisplayMode.BUBBLE -> 138.dp
-            OverlayDisplayMode.PILL -> 324.dp
-            OverlayDisplayMode.CARD -> 340.dp
+            OverlayDisplayMode.BUBBLE -> geo.bubbleWidthDp.dp
+            OverlayDisplayMode.PILL -> geo.pillWidthDp.dp
+            OverlayDisplayMode.CARD -> geo.cardWidthDp.dp
         },
         animationSpec = morphSpring,
         label = "island_width"
     )
-    val targetCorner by animateDpAsState(
-        targetValue = when (mode) {
-            OverlayDisplayMode.BUBBLE -> 20.dp
-            OverlayDisplayMode.PILL -> 26.dp
-            OverlayDisplayMode.CARD -> 28.dp
-        },
-        animationSpec = morphSpring,
-        label = "island_corner"
-    )
     val surfaceColor by animateColorAsState(
         targetValue = if (mode == OverlayDisplayMode.BUBBLE) Color(0xFF141413) else palette.card,
-        animationSpec = tween(200),
+        animationSpec = tween(160),
         label = "island_surface"
     )
     val borderColor by animateColorAsState(
@@ -624,54 +798,101 @@ private fun DynamicIslandOverlayContent(
             isActive -> palette.sienna.copy(alpha = 0.55f)
             else -> palette.hairline
         },
-        animationSpec = tween(200),
+        animationSpec = tween(160),
         label = "island_border"
     )
 
-    val shape = RoundedCornerShape(targetCorner)
-    Surface(
-        shape = shape,
-        color = surfaceColor,
-        shadowElevation = if (mode == OverlayDisplayMode.CARD) 12.dp else 6.dp,
-        border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier
-            .padding(horizontal = 4.dp, vertical = 2.dp)
-            .width(targetWidth)
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 420f
-                )
+    val fixedShape = RoundedCornerShape(24.dp)
+    val outerModifier = if (mode == OverlayDisplayMode.CARD && state.snapshot.pendingConfirmation == null) {
+        Modifier
+            .fillMaxSize()
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onCollapseCard
             )
-            .clip(shape)
-            .let { mod ->
-                if (mode == OverlayDisplayMode.CARD) mod else mod.clickable(onClick = onExpandCard)
-            }
+    } else {
+        Modifier.fillMaxSize()
+    }
+
+    Box(
+        modifier = outerModifier,
+        contentAlignment = Alignment.TopCenter
     ) {
-        when (mode) {
-            OverlayDisplayMode.BUBBLE -> CompactDynamicIslandRow(
-                palette = palette,
-                snapshot = state.snapshot,
-                activeTasksCount = state.activeTasks.size
-            )
-            OverlayDisplayMode.PILL -> ActiveDynamicIslandPill(
-                palette = palette,
-                snapshot = state.snapshot,
-                activeTasks = state.activeTasks,
-                onStopTurn = onStopTurn,
-                onSpeakNow = onSpeakNow
-            )
-            OverlayDisplayMode.CARD -> ExpandedDynamicIslandCard(
-                palette = palette,
-                snapshot = state.snapshot,
-                activeTasks = state.activeTasks,
-                onCollapse = onCollapseCard,
-                onSpeakNow = onSpeakNow,
-                onStopTurn = onStopTurn,
-                onApproveConfirmation = onApproveConfirmation,
-                onOpenSarahApp = onOpenSarahApp,
-                onHideOverlay = onHideOverlay
-            )
+        Surface(
+            shape = fixedShape,
+            color = surfaceColor,
+            shadowElevation = 0.dp,
+            border = BorderStroke(1.dp, borderColor),
+            modifier = Modifier
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+                .width(targetWidth)
+                .animateContentSize(
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = 620f
+                    )
+                )
+                .clip(fixedShape)
+                .let { mod ->
+                    if (mode == OverlayDisplayMode.CARD) {
+                        mod.clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                            onClick = {}
+                        )
+                    } else {
+                        mod.clickable(onClick = onExpandCard)
+                    }
+                }
+        ) {
+            when (mode) {
+                OverlayDisplayMode.BUBBLE -> CompactDynamicIslandRow(
+                    palette = palette,
+                    snapshot = state.snapshot,
+                    activeTasksCount = state.activeTasks.size,
+                    centerGapWidthDp = geo.centerGapWidthDp
+                )
+                OverlayDisplayMode.PILL -> Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ActiveDynamicIslandPill(
+                        palette = palette,
+                        snapshot = state.snapshot,
+                        activeTasks = state.activeTasks,
+                        pillWidthDp = geo.pillWidthDp,
+                        onStopTurn = onStopTurn,
+                        onSpeakNow = onSpeakNow
+                    )
+                }
+                OverlayDisplayMode.CARD -> {
+                    val density = androidx.compose.ui.platform.LocalDensity.current.density.coerceAtLeast(1f)
+                    val maxCardHeightDp = ((geo.screenHeightPx / density) * 0.70f)
+                        .toInt()
+                        .coerceIn(220, 420)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = maxCardHeightDp.dp)
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        ExpandedDynamicIslandCard(
+                            palette = palette,
+                            snapshot = state.snapshot,
+                            activeTasks = state.activeTasks,
+                            cardWidthDp = geo.cardWidthDp,
+                            onCollapse = onCollapseCard,
+                            onSpeakNow = onSpeakNow,
+                            onStopTurn = onStopTurn,
+                            onApproveConfirmation = onApproveConfirmation,
+                            onOpenSarahApp = onOpenSarahApp,
+                            onHideOverlay = onHideOverlay
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -680,23 +901,29 @@ private fun DynamicIslandOverlayContent(
 private fun CompactDynamicIslandRow(
     palette: SarahPalette,
     snapshot: PipelineUiSnapshot,
-    activeTasksCount: Int
+    activeTasksCount: Int,
+    centerGapWidthDp: Int
 ) {
     val isActive = FloatingOverlayLogic.isActivePhase(snapshot.phase) || activeTasksCount > 0
-    val pulseTransition = rememberInfiniteTransition(label = "island_compact_pulse")
-    val dotScale by pulseTransition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = if (isActive) 1.18f else 1.0f,
-        animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
-        label = "island_compact_dot_scale"
-    )
+    val dotScale = if (isActive) {
+        val pulseTransition = rememberInfiniteTransition(label = "island_compact_pulse")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0.88f,
+            targetValue = 1.18f,
+            animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+            label = "island_compact_dot_scale"
+        )
+        animated
+    } else {
+        1.0f
+    }
     val dotColor by animateColorAsState(
         targetValue = when {
             snapshot.micMuted || snapshot.callPaused -> Color(0xFF8B8980)
             isActive -> palette.sienna
             else -> palette.sage
         },
-        animationSpec = tween(180),
+        animationSpec = tween(160),
         label = "island_compact_dot"
     )
 
@@ -714,8 +941,12 @@ private fun CompactDynamicIslandRow(
             centerColor = palette.sienna
         )
 
-        // Leaves space in the center to straddle the top-center camera punch-hole
-        Spacer(Modifier.width(44.dp))
+        if (centerGapWidthDp > 0) {
+            // Straddles the top-center camera punch-hole
+            Spacer(Modifier.width(centerGapWidthDp.dp))
+        } else {
+            Spacer(Modifier.width(10.dp))
+        }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -745,17 +976,23 @@ private fun ActiveDynamicIslandPill(
     palette: SarahPalette,
     snapshot: PipelineUiSnapshot,
     activeTasks: List<AutonomousTaskEntity>,
+    pillWidthDp: Int,
     onStopTurn: () -> Unit,
     onSpeakNow: () -> Unit
 ) {
     val isActive = FloatingOverlayLogic.isActivePhase(snapshot.phase)
-    val pulseTransition = rememberInfiniteTransition(label = "island_pill_pulse")
-    val badgeScale by pulseTransition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = if (isActive) 1.10f else 1.0f,
-        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
-        label = "island_pill_scale"
-    )
+    val badgeScale = if (isActive) {
+        val pulseTransition = rememberInfiniteTransition(label = "island_pill_pulse")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0.92f,
+            targetValue = 1.10f,
+            animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+            label = "island_pill_scale"
+        )
+        animated
+    } else {
+        1.0f
+    }
 
     val titleText = when {
         snapshot.pendingConfirmation != null -> "Confirm action"
@@ -776,7 +1013,7 @@ private fun ActiveDynamicIslandPill(
 
     Row(
         modifier = Modifier
-            .fillMaxWidth()
+            .requiredWidth(pillWidthDp.dp)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -856,6 +1093,7 @@ private fun ExpandedDynamicIslandCard(
     palette: SarahPalette,
     snapshot: PipelineUiSnapshot,
     activeTasks: List<AutonomousTaskEntity>,
+    cardWidthDp: Int,
     onCollapse: () -> Unit,
     onSpeakNow: () -> Unit,
     onStopTurn: () -> Unit,
@@ -869,7 +1107,7 @@ private fun ExpandedDynamicIslandCard(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
+            .requiredWidth(cardWidthDp.dp)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {

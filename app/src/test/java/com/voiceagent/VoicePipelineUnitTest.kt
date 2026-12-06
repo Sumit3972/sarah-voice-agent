@@ -376,6 +376,17 @@ class VoicePipelineUnitTest {
         assertEquals(1.6f to 0.28f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.STRICT))
         assertEquals(2.6f to 0.15f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.BALANCED))
         assertEquals(3.2f to 0.10f, LocalWakeWordEngine.kwsParamsForSensitivity(com.voiceagent.config.WakeSensitivity.HIGH_PICKUP))
+        assertEquals(0.94f, LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.STRICT), 0.001f)
+        assertEquals(0.90f, LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.BALANCED), 0.001f)
+        assertEquals(0.75f, LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.HIGH_PICKUP), 0.001f)
+        assertTrue(
+            LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.STRICT) >
+                LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.BALANCED)
+        )
+        assertTrue(
+            LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.BALANCED) >
+                LocalWakeWordEngine.owwThresholdForSensitivity(com.voiceagent.config.WakeSensitivity.HIGH_PICKUP)
+        )
         assertEquals("hey sarah", LocalWakeWordEngine.matchWakeTranscript("Hey Sarah open WhatsApp"))
         assertEquals("sarah", LocalWakeWordEngine.matchWakeTranscript("Sarah"))
         assertEquals("sarah", LocalWakeWordEngine.matchWakeTranscript("Sara, check battery"))

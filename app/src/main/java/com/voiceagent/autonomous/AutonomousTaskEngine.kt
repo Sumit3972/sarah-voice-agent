@@ -39,6 +39,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.text.SimpleDateFormat
@@ -175,12 +177,29 @@ class AutonomousTaskEngine(
             "memory_facts",
             "swarm_dispatch"
         )
+
+        internal fun toolsForTask(mode: String): Set<String> {
+            return if (mode == AutonomousTaskHelpers.MODE_ONE_SHOT) {
+                AUTONOMOUS_TOOL_SET + "autonomous_task"
+            } else {
+                AUTONOMOUS_TOOL_SET
+            }
+        }
     }
+
+    private class TickOwnerContext(val taskId: Long) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<TickOwnerContext>
+    }
+
+    private data class TrackedTickJob(
+        val job: Job,
+        val owner: TickOwnerContext
+    )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val taskMutexes = ConcurrentHashMap<Long, Mutex>()
     private val fallbackScreenLease = Mutex()
-    private val activeTickJobs = ConcurrentHashMap<Long, MutableSet<Job>>()
+    private val activeTickJobs = ConcurrentHashMap<Long, MutableSet<TrackedTickJob>>()
     private val pendingNotifBuffers = ConcurrentHashMap<Long, MutableList<CachedNotification>>()
     private val debounceJobs = ConcurrentHashMap<Long, Job>()
     private val recentNotifSignatures = ConcurrentHashMap<Long, Pair<String, Long>>()
@@ -312,20 +331,32 @@ class AutonomousTaskEngine(
 
     private fun launchTaskTick(taskId: Long, triggerSource: String, eventPayload: String?) {
         val jobSet = activeTickJobs.computeIfAbsent(taskId) { ConcurrentHashMap.newKeySet() }
-        val job = scope.launch {
+        val owner = TickOwnerContext(taskId)
+        val job = scope.launch(owner) {
             executeTaskTick(taskId, triggerSource, eventPayload)
         }
-        jobSet += job
+        val tracked = TrackedTickJob(job = job, owner = owner)
+        jobSet += tracked
         job.invokeOnCompletion {
-            jobSet.remove(job)
+            jobSet.remove(tracked)
         }
     }
 
-    private fun cancelAllTickJobsForTask(taskId: Long) {
-        activeTickJobs.remove(taskId)?.let { jobs ->
-            jobs.toList().forEach { it.cancel() }
+    private fun cancelAllTickJobsForTask(taskId: Long, excludeOwner: TickOwnerContext? = null) {
+        val jobs = activeTickJobs[taskId]
+        var keptCaller = false
+        jobs?.toList()?.forEach { tracked ->
+            if (excludeOwner != null && tracked.owner === excludeOwner) {
+                keptCaller = true
+            } else {
+                tracked.job.cancel()
+                jobs.remove(tracked)
+            }
         }
-        llmRouter.antigravityProvider.cancelCall("autonomous_task_$taskId")
+        if (!keptCaller) {
+            activeTickJobs.remove(taskId)
+            llmRouter.antigravityProvider.cancelCall("autonomous_task_$taskId")
+        }
     }
 
     suspend fun createTask(
@@ -433,9 +464,10 @@ class AutonomousTaskEngine(
     }
 
     suspend fun stopTask(taskId: Long): Boolean {
+        val callerOwner = kotlinx.coroutines.currentCoroutineContext()[TickOwnerContext]
         val task = dao.getAutonomousTaskById(taskId) ?: return false
         debounceJobs.remove(taskId)?.cancel()
-        cancelAllTickJobsForTask(taskId)
+        cancelAllTickJobsForTask(taskId, excludeOwner = callerOwner)
         pendingNotifBuffers.remove(taskId)
         cancelAlarm(taskId)
         taskMutexes.remove(taskId)
@@ -459,10 +491,11 @@ class AutonomousTaskEngine(
     }
 
     suspend fun stopAllTasks(): Int {
+        val callerOwner = kotlinx.coroutines.currentCoroutineContext()[TickOwnerContext]
         val runnable = dao.getRunnableOrWaitingAutonomousTasks()
         for (task in runnable) {
             debounceJobs.remove(task.id)?.cancel()
-            cancelAllTickJobsForTask(task.id)
+            cancelAllTickJobsForTask(task.id, excludeOwner = callerOwner)
             pendingNotifBuffers.remove(task.id)
             cancelAlarm(task.id)
             taskMutexes.remove(task.id)
@@ -483,7 +516,7 @@ class AutonomousTaskEngine(
             )
         }
         for (taskId in activeTickJobs.keys.toList()) {
-            cancelAllTickJobsForTask(taskId)
+            cancelAllTickJobsForTask(taskId, excludeOwner = callerOwner)
         }
         refreshOngoingNotification()
         swarmOrchestrator?.cancelAllWorkers("stop_all_tasks")
@@ -641,11 +674,12 @@ class AutonomousTaskEngine(
             Log.i(PipelineConfig.LOG_TAG, "[AutonomousEngine] Executing tick #${task.runCount + 1} for task #$taskId (${task.title}) via Gemini 4 Hydrogen ($thinkingLevel)")
 
             val callTag = "autonomous_task_$taskId"
+            val selectedToolsForTask = toolsForTask(task.mode)
             val runStream: suspend () -> Unit = {
                 llmRouter.antigravityProvider.streamTurn(
                     context = context,
                     userText = tickUserPrompt,
-                    selectedTools = AUTONOMOUS_TOOL_SET,
+                    selectedTools = selectedToolsForTask,
                     thinkingLevel = thinkingLevel,
                     trackActiveCall = true,
                     callTag = callTag

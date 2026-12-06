@@ -962,7 +962,11 @@ internal fun AiCredentialsScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "Gemini ${acc.geminiPercent}% · Claude ${acc.claudePercent}%",
+                                                    text = if (acc.claudePercent >= 0) {
+                                                        "Hydrogen ${acc.geminiPercent}% · Claude ${acc.claudePercent}%"
+                                                    } else {
+                                                        "Hydrogen ${acc.geminiPercent}%"
+                                                    },
                                                     color = palette.muted,
                                                     fontSize = 11.sp
                                                 )

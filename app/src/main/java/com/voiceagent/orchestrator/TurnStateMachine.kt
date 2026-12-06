@@ -29,6 +29,7 @@ import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.SecretsProvider
 import com.voiceagent.config.WakeCueMode
 import com.voiceagent.config.WakeSensitivity
+import com.voiceagent.config.asStrOrNull
 import com.voiceagent.debug.ToolTraceLogger
 import com.voiceagent.llm.IntentMode
 import com.voiceagent.llm.LlmStreamEvent
@@ -53,6 +54,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -292,6 +294,42 @@ internal object LocalFastPathMatcher {
     )
     private val SYSTEM_TOGGLE_REGEX = Regex("^(turn on|enable|switch on|turn off|disable|switch off)\\s+(?:the\\s+)?(wifi|wi-fi|bluetooth|hotspot|location|gps|airplane(?: mode)?|auto[- ]?rotate|dnd|do not disturb|dark mode|battery saver|power saver)$")
     private val OPEN_APP_REGEX = Regex("^(?:open|launch|start)\\s+([a-z\\s]+)$")
+    private val CALL_EN_REGEX = Regex("^(?:call(?:\\s+to)?|phone|dial)\\s+([\\p{L}\\p{N}._'\\-\\s]{1,36})$")
+    private val CALL_HI_POST_REGEX = Regex("^([\\p{L}\\p{N}._'\\-\\s]{1,36})\\s+(?:ko\\s+(?:call|phone|dial)\\s+(?:karo|kar|lagao|laga)|को\\s+(?:कॉल|फोन|फ़ोन)\\s+(?:करो|लगाओ))$")
+    private val CALL_HI_PRE_REGEX = Regex("^(?:call\\s+(?:karo|lagao)|phone\\s+(?:karo|lagao))\\s+(?:to\\s+)?([\\p{L}\\p{N}._'\\-\\s]{1,36})$")
+    private val CALL_NON_CONTACT_BLOCKLIST = setOf(
+        "me", "myself", "us", "you", "him", "her", "them", "it", "this", "that",
+        "back", "again", "someone", "anyone", "anybody", "everybody", "everyone",
+        "a", "an", "the", "my", "your", "our", "their", "his", "battery", "settings",
+        "screen", "uber", "ola", "cab", "taxi", "police", "ambulance", "fire", "emergency",
+        "911", "112", "100", "108", "customer", "support", "helpline"
+    )
+    private val CALL_APP_DISQUALIFIERS = setOf(
+        "whatsapp", "video", "telegram", "zoom", "meet", "facetime", "skype", "discord", "speaker"
+    )
+
+    private fun extractCallTarget(norm: String): String? {
+        val tokens = norm.split(' ')
+        if (tokens.any { it in CALL_APP_DISQUALIFIERS }) return null
+
+        val rawCandidate = CALL_EN_REGEX.matchEntire(norm)?.groupValues?.getOrNull(1)
+            ?: CALL_HI_POST_REGEX.matchEntire(norm)?.groupValues?.getOrNull(1)
+            ?: CALL_HI_PRE_REGEX.matchEntire(norm)?.groupValues?.getOrNull(1)
+            ?: return null
+
+        val candidate = rawCandidate
+            .removePrefix("to ")
+            .removeSuffix(" ko")
+            .trim()
+        if (candidate.isBlank() || candidate.length > 32) return null
+
+        val words = candidate.split(' ').filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 3) return null
+        if (words.first() in CALL_NON_CONTACT_BLOCKLIST || words.last() in CALL_NON_CONTACT_BLOCKLIST) {
+            return null
+        }
+        return candidate
+    }
 
     fun match(userText: String): LocalFastPathAction? {
         var norm = userText.trim()
@@ -366,6 +404,17 @@ internal object LocalFastPathMatcher {
                     }
                 )
             }
+        }
+
+        extractCallTarget(norm)?.let { callTarget ->
+            return LocalFastPathAction(
+                toolName = "device_intent",
+                action = "place_call",
+                spokenConfirm = "Calling $callTarget.",
+                extraArgs = buildJsonObject {
+                    put("target", callTarget)
+                }
+            )
         }
 
         return when {
@@ -678,6 +727,11 @@ class TurnStateMachine(
     }
 
     fun triggerManualWake() {
+        if (_state.value.callPaused || callCoordinator.isPhoneOrVoipCallActive()) {
+            Log.i(PipelineConfig.LOG_TAG, "[Wake] Ignoring manual wake while phone/VoIP call is active")
+            setPhase(if (running.get()) ConversationPhase.IDLE_STANDBY else ConversationPhase.STOPPED)
+            return
+        }
         if (muted.get()) {
             muted.set(false)
             signalMuteWaiters()
@@ -898,9 +952,9 @@ class TurnStateMachine(
                     }
                     if (!_state.value.callPaused) {
                         _state.update { it.copy(callPaused = true, routingReason = "call active") }
-                        if (_state.value.phase != ConversationPhase.IDLE_STANDBY && _state.value.phase != ConversationPhase.STOPPED) {
-                            setPhase(ConversationPhase.IDLE_STANDBY)
-                        }
+                    }
+                    if (shouldForceIdleInAudioLoop(_state.value.phase, callActive = true, micMuted = muted.get())) {
+                        setPhase(ConversationPhase.IDLE_STANDBY)
                     }
                     runCatching { Thread.sleep(350L) }
                     continue
@@ -916,6 +970,10 @@ class TurnStateMachine(
                         bargeInPreRoll.snapshotAndClear()
                         speechTailRing.clear()
                         consecutiveSpeechFrames = 0
+                    }
+                    if (shouldForceIdleInAudioLoop(_state.value.phase, callActive = false, micMuted = true)) {
+                        closeSttTurnIfOpen()
+                        setPhase(ConversationPhase.IDLE_STANDBY)
                     }
                     muteLock.lock()
                     try {
@@ -1104,6 +1162,11 @@ class TurnStateMachine(
             }
 
             ConversationPhase.LISTENING -> {
+                if (muted.get() || _state.value.callPaused) {
+                    consecutiveSpeechFrames = 0
+                    setPhase(ConversationPhase.IDLE_STANDBY)
+                    return
+                }
                 if (foregroundSpeech) {
                     consecutiveSpeechFrames++
                     if (consecutiveSpeechFrames >= PipelineConfig.ONSET_CONSECUTIVE_FRAMES) {
@@ -1221,7 +1284,7 @@ class TurnStateMachine(
                         currentPartialText = ""
                         turnTranscriptSegments.clear()
                         pendingPostWakeCommand = true
-                        setPhase(ConversationPhase.LISTENING)
+                        setPhase(resolvePostTurnPhase(running.get(), muted.get(), _state.value.callPaused))
                         return
                     }
                     val tailSnap = speechTailRing.snapshotAndClear()
@@ -1557,7 +1620,7 @@ class TurnStateMachine(
                     val gateMs = wakeCuePlayer.playWakeCueIfEnabled()
                     suppressVadUntilMs = System.currentTimeMillis() + gateMs
                     _state.update { it.copy(liveTranscript = "") }
-                    setPhase(ConversationPhase.LISTENING)
+                    setPhase(resolvePostTurnPhase(running.get(), muted.get(), _state.value.callPaused))
                     return true
                 }
             }
@@ -1824,7 +1887,7 @@ class TurnStateMachine(
                         turnTranscriptSegments.clear()
                         closeSttTurnIfOpen()
                         pendingPostWakeCommand = true
-                        setPhase(ConversationPhase.LISTENING)
+                        setPhase(resolvePostTurnPhase(running.get(), muted.get(), _state.value.callPaused))
                     }
                 }
             } else {
@@ -1888,8 +1951,8 @@ class TurnStateMachine(
             val wakeConfirmed = hadExplicitWake || confirmedByLocalWake || confirmedBySttFinal || rescuedByPartialTail
             val cleaned = (strippedWake ?: finalRaw).trim()
             if (cleaned.length < 2) {
-                Log.d(PipelineConfig.LOG_TAG, "Empty transcript after commit -> LISTENING")
-                setPhase(ConversationPhase.LISTENING)
+                Log.d(PipelineConfig.LOG_TAG, "Empty transcript after commit -> post-turn phase")
+                setPhase(resolvePostTurnPhase(running.get(), muted.get(), _state.value.callPaused))
                 return@launch
             }
             if (VoiceCommandFilters.isStopCommand(cleaned)) {
@@ -1963,9 +2026,11 @@ class TurnStateMachine(
         speechTailRing.clear()
         toolRegistry.clearPerTurnState()
         activeReplyJob?.cancel()
+        fishClient.abortNow()
         activeSpokenTtsText = ""
         activeReplyJob = scope.launch {
             val tTurnStart = System.currentTimeMillis()
+            var dynamicAckJob: Job? = null
             _state.update {
                 it.copy(
                     liveTranscript = if (fromFollowUp) "" else userText,
@@ -1985,9 +2050,27 @@ class TurnStateMachine(
                 _state.update { it.copy(activeSessionId = activeSessionId) }
 
                 // 1b. Zero-LLM local fast-path for unambiguous 1-shot commands (~200-400ms instead of 5-13s)
-                val fastPath = if (!fromFollowUp && attachedImageBase64.isNullOrBlank()) {
+                val rawFastPath = if (!fromFollowUp && attachedImageBase64.isNullOrBlank()) {
                     LocalFastPathMatcher.match(userText)
                 } else null
+                val fastPath = if (rawFastPath != null && rawFastPath.action == "place_call") {
+                    val rawTarget = rawFastPath.extraArgs["target"].asStrOrNull().orEmpty()
+                    val resolved = withContext(Dispatchers.IO) {
+                        toolRegistry.deviceIntentTool.resolveUniqueContactForCall(rawTarget)
+                    }
+                    if (resolved != null) {
+                        val (displayName, phone) = resolved
+                        rawFastPath.copy(
+                            spokenConfirm = "Calling $displayName.",
+                            extraArgs = buildJsonObject { put("target", phone) }
+                        )
+                    } else {
+                        Log.i(PipelineConfig.LOG_TAG, "[Turn] Call fast-path ambiguous/not found for '$rawTarget' -> falling back to LLM")
+                        null
+                    }
+                } else {
+                    rawFastPath
+                }
                 if (fastPath != null) {
                     if (fastPath.action == "stop_all_tasks") {
                         swarmOrchestrator?.cancelAllWorkers("stop_all_tasks")
@@ -2038,7 +2121,15 @@ class TurnStateMachine(
                         suppressVadUntilMs = System.currentTimeMillis() + 300L
                         preRollRing.snapshotAndClear()
                     }
-                    if (running.get()) setPhase(ConversationPhase.LISTENING)
+                    val placedCallNow = fastPath.action == "place_call" && okFlag
+                    setPhase(
+                        resolvePostTurnPhase(
+                            running = running.get(),
+                            micMuted = muted.get(),
+                            callPaused = _state.value.callPaused || callCoordinator.isPhoneOrVoipCallActive(),
+                            placedCall = placedCallNow
+                        )
+                    )
                     return@launch
                 }
 
@@ -2047,7 +2138,7 @@ class TurnStateMachine(
                 val activePkg = SaraAccessibilityService.instance?.currentPackageName().orEmpty()
 
                 // 3. For wake-free follow-ups, gate via Mercury Decide first so background noise makes ZERO LLM/TTS calls
-                val (decision, ttsOpened) = if (fromFollowUp) {
+                val decision = if (fromFollowUp) {
                     val decideResult = withContext(Dispatchers.IO) {
                         llmRouter.decideActionRoute(
                             userText = userText,
@@ -2072,24 +2163,26 @@ class TurnStateMachine(
                             latencyMs = decideResult.latencyMs
                         )
                         _state.update { it.copy(liveTranscript = "", routingReason = decideResult.reason) }
-                        if (running.get()) setPhase(ConversationPhase.IDLE_STANDBY)
+                        setPhase(if (running.get()) ConversationPhase.IDLE_STANDBY else ConversationPhase.STOPPED)
                         return@launch
                     }
                     _state.update { it.copy(liveTranscript = userText, assistantReply = "", recentActionSteps = emptyList()) }
+                    decideResult
+                } else {
+                    withContext(Dispatchers.IO) {
+                        llmRouter.decideActionRoute(userText, ctxWindow, activePkg)
+                    }
+                }
+
+                val ttsConnectMutex = Mutex()
+                var ttsOpened = false
+                suspend fun ensureTtsSessionOpened(): Boolean = ttsConnectMutex.withLock {
+                    if (ttsOpened && fishClient.isSessionActive()) return@withLock true
                     val opened = withContext(Dispatchers.IO) {
                         fishClient.startSession(latencyMode = "balanced")
                     }
-                    decideResult to opened
-                } else {
-                    coroutineScope {
-                        val decideDeferred = async(Dispatchers.IO) {
-                            llmRouter.decideActionRoute(userText, ctxWindow, activePkg)
-                        }
-                        val ttsDeferred = async(Dispatchers.IO) {
-                            fishClient.startSession(latencyMode = "balanced")
-                        }
-                        decideDeferred.await() to ttsDeferred.await()
-                    }
+                    ttsOpened = opened
+                    opened
                 }
 
                 val sttModelTag = sttClient.activeModelTag()
@@ -2124,6 +2217,7 @@ class TurnStateMachine(
                 val clauseBuffer = ClauseStreamBuffer()
                 val phaseBReply = StringBuilder()
                 val executedToolNames = mutableListOf<String>()
+                var placedCallViaTool = false
                 var actualModelUsed = SecretsProvider.inceptionChatModel()
                 var firstClauseSent = false
                 var ackSpeechSpoken = ""
@@ -2168,13 +2262,13 @@ class TurnStateMachine(
 
                 val ackMutex = Mutex()
                 var phaseBStarted = false
-                val dynamicAckJob = if (decision.intentMode == IntentMode.TOOL_ACTION && ttsOpened) {
+                dynamicAckJob = if (decision.intentMode == IntentMode.TOOL_ACTION) {
                     scope.launch(Dispatchers.IO) {
                         val generated = runCatching {
                             llmRouter.generateDynamicAck(userText, activePkg)
                         }.getOrNull().orEmpty()
                         val cleanAck = EmotionTagNormalizer.sanitizeForSpeech(generated)
-                        if (cleanAck.isNotBlank() && !phaseBStarted) {
+                        if (cleanAck.isNotBlank() && !phaseBStarted && ensureTtsSessionOpened()) {
                             ackMutex.withLock {
                                 if (!phaseBStarted && !firstClauseSent) {
                                     ackSpeechSpoken = cleanAck
@@ -2224,6 +2318,7 @@ class TurnStateMachine(
                         is LlmStreamEvent.IgnoredNoise -> {
                             ignoredByLlm = true
                             dynamicAckJob?.cancel()
+                            ttsOpened = false
                             fishClient.abortNow()
                             Log.i(PipelineConfig.LOG_TAG, "[Turn] LLM flagged wake-free follow-up as [IGNORE_NOISE]: '$userText'")
                         }
@@ -2267,8 +2362,8 @@ class TurnStateMachine(
                                     phaseBReply.toString().trim()
                                 }
                                 _state.update { it.copy(assistantReply = displayReply) }
-                                if (ttsOpened) {
-                                    val clauses = clauseBuffer.appendDelta(emitDelta)
+                                val clauses = clauseBuffer.appendDelta(emitDelta)
+                                if (clauses.isNotEmpty() && ensureTtsSessionOpened()) {
                                     for (c in clauses) {
                                         if (!firstClauseSent) {
                                             firstClauseSent = true
@@ -2284,6 +2379,14 @@ class TurnStateMachine(
                         is LlmStreamEvent.ToolExecuted -> {
                             ensureUserTurnRecorded()
                             executedToolNames += event.name
+                            if (event.name == "device_intent" &&
+                                !event.result.contains("\"ok\":false") &&
+                                (event.result.contains("telecom_place_call") ||
+                                    event.result.contains("action_call") ||
+                                    event.result.contains("action_dial"))
+                            ) {
+                                placedCallViaTool = true
+                            }
                             val friendlyStep = humanFriendlyToolStep(event.name, event.result)
                             _state.update { snap ->
                                 snap.copy(
@@ -2307,7 +2410,7 @@ class TurnStateMachine(
                     bargeInPreRoll.snapshotAndClear()
                     preRollRing.snapshotAndClear()
                     _state.update { it.copy(liveTranscript = "", routingReason = "ignored_noise") }
-                    if (running.get()) setPhase(ConversationPhase.IDLE_STANDBY)
+                    setPhase(if (running.get()) ConversationPhase.IDLE_STANDBY else ConversationPhase.STOPPED)
                     return@launch
                 }
 
@@ -2328,8 +2431,13 @@ class TurnStateMachine(
                             phaseBReply.toString().trim()
                         }
                         _state.update { it.copy(assistantReply = displayReply) }
-                        if (ttsOpened) {
-                            clauseBuffer.appendDelta(rem).forEach { c ->
+                        val remClauses = clauseBuffer.appendDelta(rem)
+                        if (remClauses.isNotEmpty() && ensureTtsSessionOpened()) {
+                            remClauses.forEach { c ->
+                                if (!firstClauseSent) {
+                                    firstClauseSent = true
+                                    setPhase(ConversationPhase.SPEAKING_REPLY)
+                                }
                                 activeSpokenTtsText = "$activeSpokenTtsText $c".trim()
                                 fishClient.sendTextClause(c)
                             }
@@ -2337,12 +2445,16 @@ class TurnStateMachine(
                     }
                 }
 
-                if (ttsOpened) {
-                    clauseBuffer.drainRemainder()?.let { rem ->
-                        if (!firstClauseSent) setPhase(ConversationPhase.SPEAKING_REPLY)
-                        activeSpokenTtsText = "$activeSpokenTtsText $rem".trim()
-                        fishClient.sendTextClause(rem)
+                val remainderClause = clauseBuffer.drainRemainder()
+                if (remainderClause != null && ensureTtsSessionOpened()) {
+                    if (!firstClauseSent) {
+                        firstClauseSent = true
+                        setPhase(ConversationPhase.SPEAKING_REPLY)
                     }
+                    activeSpokenTtsText = "$activeSpokenTtsText $remainderClause".trim()
+                    fishClient.sendTextClause(remainderClause)
+                }
+                if (ttsOpened) {
                     fishClient.finishAndAwaitPlayback()
                     if (bargeInProbeOpen) {
                         bargeInProbeOpen = false
@@ -2409,13 +2521,26 @@ class TurnStateMachine(
                     }
                 }
 
-                if (running.get()) {
-                    setPhase(ConversationPhase.LISTENING)
-                }
+                val placedCallNow = placedCallViaTool ||
+                    (("device_intent" in executedToolNames) && callCoordinator.isPhoneOrVoipCallActive())
+                setPhase(
+                    resolvePostTurnPhase(
+                        running = running.get(),
+                        micMuted = muted.get(),
+                        callPaused = _state.value.callPaused || placedCallNow,
+                        placedCall = placedCallNow
+                    )
+                )
             } catch (ce: CancellationException) {
+                dynamicAckJob?.cancel()
+                if (activeReplyJob === currentCoroutineContext()[Job]) {
+                    fishClient.abortNow()
+                }
                 Log.d(PipelineConfig.LOG_TAG, "Assistant turn cancelled (barge-in or new turn)")
                 throw ce
             } catch (e: Exception) {
+                dynamicAckJob?.cancel()
+                fishClient.abortNow()
                 Log.e(PipelineConfig.LOG_TAG, "Assistant turn failed: ${e.message}", e)
                 ToolTraceLogger.recordException(
                     stage = "turn",
@@ -2424,7 +2549,9 @@ class TurnStateMachine(
                     message = e.message ?: "Assistant turn failed"
                 )
                 _state.update { it.copy(assistantReply = "Sorry, I hit a quick connection issue.") }
-                if (running.get()) setPhase(ConversationPhase.LISTENING)
+                setPhase(resolvePostTurnPhase(running.get(), muted.get(), _state.value.callPaused))
+            } finally {
+                dynamicAckJob?.cancel()
             }
         }
     }
@@ -2443,6 +2570,36 @@ class TurnStateMachine(
             "memory_facts" -> "Updated memory"
             "session_store" -> "Checked past chats"
             else -> toolName.replace('_', ' ')
+        }
+    }
+
+    companion object {
+        internal fun resolvePostTurnPhase(
+            running: Boolean,
+            micMuted: Boolean,
+            callPaused: Boolean,
+            placedCall: Boolean = false
+        ): ConversationPhase {
+            if (!running) return ConversationPhase.STOPPED
+            if (micMuted || callPaused || placedCall) return ConversationPhase.IDLE_STANDBY
+            return ConversationPhase.LISTENING
+        }
+
+        internal fun shouldForceIdleInAudioLoop(
+            phase: ConversationPhase,
+            callActive: Boolean,
+            micMuted: Boolean
+        ): Boolean {
+            if (callActive) {
+                return phase != ConversationPhase.IDLE_STANDBY && phase != ConversationPhase.STOPPED
+            }
+            if (micMuted) {
+                return phase == ConversationPhase.LISTENING ||
+                    phase == ConversationPhase.WAKE_CHECK ||
+                    phase == ConversationPhase.SPEAKING ||
+                    phase == ConversationPhase.PAUSE_WAIT
+            }
+            return false
         }
     }
 

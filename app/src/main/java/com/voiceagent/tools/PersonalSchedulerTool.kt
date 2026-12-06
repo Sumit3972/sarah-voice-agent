@@ -125,6 +125,30 @@ class PersonalSchedulerTool(
                     }
                 }
             }
+            if (results.isEmpty()) {
+                appContext.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    while (c.moveToNext() && results.size < 10) {
+                        val name = c.getString(0).orEmpty()
+                        val num = c.getString(1).orEmpty()
+                        if (name.isNotBlank() && num.isNotBlank() && DeviceIntentTool.isFuzzyContactMatch(query, name)) {
+                            results += buildJsonObject {
+                                put("source", "contacts_fuzzy")
+                                put("name", name)
+                                put("phone", num)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         return buildJsonObject {

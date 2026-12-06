@@ -180,9 +180,7 @@ class AntigravityCodeAssistProvider(
     }
 
     private val modelHierarchy = listOf(
-        OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
-        OAuthAccountPool.MODEL_CLAUDE_SONNET,
-        OAuthAccountPool.MODEL_CLAUDE_OPUS
+        OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN
     )
 
     fun streamTurn(
@@ -275,22 +273,38 @@ class AntigravityCodeAssistProvider(
                         if (round >= 2) {
                             pruneStaleUiTrees(workingContents)
                         }
-                        val roundResult = executeSseRound(
-                            token = token,
-                            projectId = projectId,
-                            model = model,
-                            systemPrompt = context.systemPrompt,
-                            contents = workingContents,
-                            tools = if (toolDecls.isNotEmpty()) toolDecls else null,
-                            forceToolCall = (round == 0 && toolDecls.isNotEmpty() && !model.contains("claude") && model != OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN),
-                            thinkingLevel = thinkingLevel,
-                            trackActiveCall = trackActiveCall,
-                            callTag = callTag,
-                            onDelta = { delta ->
-                                fullText.append(delta)
-                                emit(LlmStreamEvent.TextDelta(delta))
+                        var roundResult = SseRoundResult("", emptyList())
+                        for (emptyAttempt in 0..2) {
+                            currentCoroutineContext().ensureActive()
+                            if (emptyAttempt > 0) {
+                                val backoffMs = 250L * emptyAttempt
+                                Log.w(
+                                    PipelineConfig.LOG_TAG,
+                                    "[Antigravity] Empty SSE on $model (round=$round); retrying attempt $emptyAttempt/2 with thinking=LOW after ${backoffMs}ms"
+                                )
+                                kotlinx.coroutines.delay(backoffMs)
                             }
-                        )
+                            val attemptThinking = if (emptyAttempt == 0) thinkingLevel else "LOW"
+                            roundResult = executeSseRound(
+                                token = token,
+                                projectId = projectId,
+                                model = model,
+                                systemPrompt = context.systemPrompt,
+                                contents = workingContents,
+                                tools = if (toolDecls.isNotEmpty()) toolDecls else null,
+                                forceToolCall = false,
+                                thinkingLevel = attemptThinking,
+                                trackActiveCall = trackActiveCall,
+                                callTag = callTag,
+                                onDelta = { delta ->
+                                    fullText.append(delta)
+                                    emit(LlmStreamEvent.TextDelta(delta))
+                                }
+                            )
+                            if (roundResult.text.isNotBlank() || roundResult.functionCalls.isNotEmpty()) {
+                                break
+                            }
+                        }
 
                         if (roundResult.functionCalls.isEmpty()) {
                             if (toolDecls.isNotEmpty() && roundResult.text.isNotEmpty()) {
@@ -444,6 +458,7 @@ class AntigravityCodeAssistProvider(
                                 forceToolCall = false,
                                 thinkingLevel = thinkingLevel,
                                 trackActiveCall = trackActiveCall,
+                                callTag = callTag,
                                 onDelta = { delta ->
                                     fullText.append(delta)
                                     emit(LlmStreamEvent.TextDelta(delta))
@@ -507,8 +522,7 @@ class AntigravityCodeAssistProvider(
     ): String? = withContext(Dispatchers.IO) {
         val accounts = pool.getOrderedAccounts("gemini")
         val quickModels = listOf(
-            OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
-            OAuthAccountPool.MODEL_CLAUDE_SONNET
+            OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN
         )
         for (acc in accounts.take(2)) {
             val token = runCatching { pool.getAccessToken(acc) }.getOrNull() ?: continue
@@ -520,23 +534,26 @@ class AntigravityCodeAssistProvider(
                 }
             )
             for (model in quickModels) {
-                val out = StringBuilder()
-                val ok = runCatching {
-                    executeSseRound(
-                        token = token,
-                        projectId = projectId,
-                        model = model,
-                        systemPrompt = systemPrompt,
-                        contents = contents,
-                        tools = null,
-                        forceToolCall = false,
-                        thinkingLevel = thinkingLevel,
-                        trackActiveCall = false,
-                        callTag = "quick",
-                        onDelta = { out.append(it) }
-                    )
-                }.isSuccess
-                if (ok && out.isNotBlank()) return@withContext out.toString()
+                for (attempt in 0..1) {
+                    if (attempt > 0) kotlinx.coroutines.delay(200L)
+                    val out = StringBuilder()
+                    val ok = runCatching {
+                        executeSseRound(
+                            token = token,
+                            projectId = projectId,
+                            model = model,
+                            systemPrompt = systemPrompt,
+                            contents = contents,
+                            tools = null,
+                            forceToolCall = false,
+                            thinkingLevel = if (attempt == 0) thinkingLevel else "LOW",
+                            trackActiveCall = false,
+                            callTag = "quick",
+                            onDelta = { out.append(it) }
+                        )
+                    }.isSuccess
+                    if (ok && out.isNotBlank()) return@withContext out.toString()
+                }
             }
         }
         null
@@ -595,8 +612,7 @@ class AntigravityCodeAssistProvider(
     ): String? = withContext(Dispatchers.IO) {
         val accounts = pool.getOrderedAccounts("gemini")
         val visionModels = listOf(
-            OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN,
-            OAuthAccountPool.MODEL_CLAUDE_SONNET
+            OAuthAccountPool.MODEL_GEMINI_4_HYDROGEN
         )
         for (acc in accounts.take(3)) {
             val token = runCatching { pool.getAccessToken(acc) }.getOrNull() ?: continue
@@ -616,23 +632,28 @@ class AntigravityCodeAssistProvider(
                 }
             )
             for (model in visionModels) {
-                val out = StringBuilder()
-                val ok = runCatching {
-                    executeSseRound(
-                        token = token,
-                        projectId = projectId,
-                        model = model,
-                        systemPrompt = "You are a precise Android screen-vision helper. Reply strictly in English. Concisely identify ONLY task-relevant UI state, dates/status text, and which red Set-of-Marks numbered boxes [N] match target buttons. Be factual and ultra-brief (<60 words).",
-                        contents = contents,
-                        tools = null,
-                        forceToolCall = false,
-                        thinkingLevel = "MEDIUM",
-                        onDelta = { out.append(it) }
-                    )
-                }.isSuccess
-                if (ok && out.isNotBlank()) {
-                    Log.i(PipelineConfig.LOG_TAG, "[Antigravity] Screen vision described by $model (${out.length} chars)")
-                    return@withContext out.toString().trim()
+                for (attempt in 0..1) {
+                    if (attempt > 0) kotlinx.coroutines.delay(200L)
+                    val out = StringBuilder()
+                    val ok = runCatching {
+                        executeSseRound(
+                            token = token,
+                            projectId = projectId,
+                            model = model,
+                            systemPrompt = "You are a precise Android screen-vision helper. Reply strictly in English. Concisely identify ONLY task-relevant UI state, dates/status text, and which red Set-of-Marks numbered boxes [N] match target buttons. Be factual and ultra-brief (<60 words).",
+                            contents = contents,
+                            tools = null,
+                            forceToolCall = false,
+                            thinkingLevel = if (attempt == 0) "MEDIUM" else "LOW",
+                            trackActiveCall = false,
+                            callTag = "vision",
+                            onDelta = { out.append(it) }
+                        )
+                    }.isSuccess
+                    if (ok && out.isNotBlank()) {
+                        Log.i(PipelineConfig.LOG_TAG, "[Antigravity] Screen vision described by $model (${out.length} chars)")
+                        return@withContext out.toString().trim()
+                    }
                 }
             }
         }
@@ -758,6 +779,7 @@ class AntigravityCodeAssistProvider(
         val funcCalls = mutableListOf<GeminiFuncCall>()
         var lastFinishReason = ""
         var lastUsageSummary = ""
+        var thoughtPartsCount = 0
 
         try {
             call.execute().use { resp ->
@@ -791,7 +813,10 @@ class AntigravityCodeAssistProvider(
                 for (pEl in parts) {
                     val pObj = pEl.asObjOrNull() ?: continue
                     val isThought = pObj["thought"]?.toString()?.equals("true", ignoreCase = true) == true
-                    if (isThought) continue
+                    if (isThought) {
+                        thoughtPartsCount++
+                        continue
+                    }
                     val t = pObj["text"].asStrOrNull()
                     if (!t.isNullOrEmpty()) {
                         textBuf.append(t)
@@ -825,7 +850,10 @@ class AntigravityCodeAssistProvider(
         }
 
         if (textBuf.isEmpty() && funcCalls.isEmpty()) {
-            Log.w(PipelineConfig.LOG_TAG, "[Antigravity] Empty SSE output on $model (finish=$lastFinishReason, usage=$lastUsageSummary)")
+            Log.w(
+                PipelineConfig.LOG_TAG,
+                "[Antigravity] Empty SSE output on $model (finish=$lastFinishReason, thoughts=$thoughtPartsCount, usage=$lastUsageSummary)"
+            )
         }
         return SseRoundResult(textBuf.toString(), funcCalls)
     }

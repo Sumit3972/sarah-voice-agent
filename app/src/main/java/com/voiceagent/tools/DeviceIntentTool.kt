@@ -13,16 +13,19 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.voiceagent.accessibility.IdleWaiter
 import com.voiceagent.accessibility.SaraAccessibilityService
+import com.voiceagent.audio.CallAndAudioFocusCoordinator
 import com.voiceagent.config.PipelineConfig
 import com.voiceagent.config.asBoolOrNull
 import com.voiceagent.config.asIntOrNull
@@ -41,6 +44,93 @@ class DeviceIntentTool(
     private val dao: MemoryDao
 ) {
     companion object {
+        private fun isDialerOrCallPackage(pkg: String): Boolean {
+            if (pkg.isBlank()) return false
+            val lower = pkg.lowercase(Locale.ROOT)
+            return lower.contains("incall") ||
+                lower.contains("dialer") ||
+                lower.contains("telecom") ||
+                lower.contains("telephony") ||
+                lower.contains("callui") ||
+                lower == "com.android.phone"
+        }
+
+        internal fun phoneticSkeleton(raw: String): String {
+            val clean = raw.lowercase(Locale.ROOT)
+                .replace(Regex("[^\\p{L}\\p{N}]"), "")
+            if (clean.isEmpty()) return ""
+            val replaced = clean
+                .replace("chh", "ch")
+                .replace("bh", "b")
+                .replace("ph", "f")
+                .replace("dh", "d")
+                .replace("th", "t")
+                .replace("kh", "k")
+                .replace("gh", "g")
+                .replace("jh", "j")
+                .replace("sh", "s")
+                .replace("aa", "a")
+                .replace("ee", "i")
+                .replace("oo", "u")
+                .replace("w", "v")
+                .replace("y", "i")
+            val sb = StringBuilder(replaced.length)
+            var prev = '\u0000'
+            for (ch in replaced) {
+                if (ch != prev) {
+                    sb.append(ch)
+                    prev = ch
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun editDistance(a: String, b: String): Int {
+            if (a == b) return 0
+            if (a.isEmpty()) return b.length
+            if (b.isEmpty()) return a.length
+            val dp = IntArray(b.length + 1) { it }
+            for (i in 1..a.length) {
+                var prevDiag = dp[0]
+                dp[0] = i
+                for (j in 1..b.length) {
+                    val temp = dp[j]
+                    val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                    dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prevDiag + cost)
+                    prevDiag = temp
+                }
+            }
+            return dp[b.length]
+        }
+
+        internal fun isFuzzyContactMatch(query: String, candidateName: String): Boolean {
+            val qNorm = query.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}\\s]"), " ").trim()
+            val cNorm = candidateName.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}\\s]"), " ").trim()
+            if (qNorm.isBlank() || cNorm.isBlank()) return false
+
+            val qSkel = phoneticSkeleton(qNorm)
+            val cSkel = phoneticSkeleton(cNorm)
+            if (qSkel.length >= 3 && qSkel == cSkel) return true
+
+            val qFlat = qNorm.replace(" ", "")
+            val cTokens = cNorm.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (qSkel.length >= 4 && cTokens.any { phoneticSkeleton(it) == qSkel }) return true
+
+            if (qFlat.length >= 4) {
+                val cFlat = cNorm.replace(" ", "")
+                if (kotlin.math.abs(qFlat.length - cFlat.length) <= 1 && editDistance(qFlat, cFlat) <= 1) {
+                    return true
+                }
+                if (cTokens.any { tok ->
+                        tok.length >= 4 && kotlin.math.abs(qFlat.length - tok.length) <= 1 && editDistance(qFlat, tok) <= 1
+                    }
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
         private val APP_PACKAGE_ALIASES = mapOf(
             "whatsapp" to "com.whatsapp",
             "whatsapp business" to "com.whatsapp.w4b",
@@ -577,13 +667,94 @@ class DeviceIntentTool(
     @SuppressLint("MissingPermission")
     private suspend fun placeCall(target: String): String {
         if (target.isBlank()) return err("Phone number or contact name is required")
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            val savedPin = resolveSavedLockPin("")
+            if (savedPin.isNullOrBlank()) {
+                return buildJsonObject {
+                    put("ok", false)
+                    put("device_locked", true)
+                    put("pin_known", false)
+                    put("error", "Phone is locked and no screen lock PIN is saved. Ask the user for their PIN first.")
+                }.toString()
+            }
+            val unlockRes = unlockDevice(savedPin)
+            if (unlockRes.contains("\"ok\":false")) {
+                return unlockRes
+            }
+        }
+
         val phone = resolvePhoneNumber(target)
             ?: return err("Could not resolve a phone number for '$target'. Check Contacts or ask user for the number.")
+        val callUri = Uri.fromParts("tel", phone, null)
         val hasCallPerm = ContextCompat.checkSelfPermission(appContext, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
-        val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        launchIntent(Intent(action, Uri.parse("tel:${Uri.encode(phone)}")))
-        return ok(if (hasCallPerm) "Calling $target ($phone)" else "Opened dialer with $phone")
+        if (!hasCallPerm) {
+            launchIntent(Intent(Intent.ACTION_DIAL, callUri))
+            return ok("Opened dialer with $phone", mapOf("phone" to phone, "method" to "action_dial"))
+        }
+
+        val tm = appContext.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val svc = SaraAccessibilityService.instance
+        val fgBefore = svc?.currentPackageName().orEmpty()
+        var methodUsed = "telecom_place_call"
+        var placed = false
+        var telecomThrew = false
+        if (tm != null) {
+            try {
+                tm.placeCall(callUri, Bundle())
+                placed = true
+            } catch (e: Exception) {
+                telecomThrew = true
+                Log.w(PipelineConfig.LOG_TAG, "[DeviceIntentTool] TelecomManager.placeCall failed (${e.message}); falling back to ACTION_CALL")
+            }
+        }
+        if (!placed) {
+            methodUsed = "action_call"
+            launchIntent(Intent(Intent.ACTION_CALL, callUri))
+        }
+
+        var verified = false
+        var lastTmInCall: Boolean? = null
+        var lastAudioInCall = false
+        var lastDialerVisible = false
+        for (attempt in 0 until 7) {
+            delay(150L)
+            lastTmInCall = runCatching { tm?.isInCall }.getOrNull()
+            lastAudioInCall = am != null && CallAndAudioFocusCoordinator.isCallAudioMode(am.mode)
+            val fgPkg = svc?.currentPackageName().orEmpty()
+            lastDialerVisible = isDialerOrCallPackage(fgPkg) && (fgPkg != fgBefore || lastAudioInCall || lastTmInCall == true)
+            if (lastTmInCall == true || lastAudioInCall || lastDialerVisible) {
+                verified = true
+                break
+            }
+        }
+
+        if (!verified && methodUsed == "telecom_place_call" && (telecomThrew || lastTmInCall == false)) {
+            Log.w(PipelineConfig.LOG_TAG, "[DeviceIntentTool] TelecomManager.placeCall unverified after poll (tmInCall=$lastTmInCall); trying ACTION_CALL fallback")
+            methodUsed = "action_call_fallback"
+            runCatching { launchIntent(Intent(Intent.ACTION_CALL, callUri)) }
+            for (attempt in 0 until 5) {
+                delay(150L)
+                lastTmInCall = runCatching { tm?.isInCall }.getOrNull()
+                lastAudioInCall = am != null && CallAndAudioFocusCoordinator.isCallAudioMode(am.mode)
+                val fgPkg = svc?.currentPackageName().orEmpty()
+                lastDialerVisible = isDialerOrCallPackage(fgPkg) && (fgPkg != fgBefore || lastAudioInCall || lastTmInCall == true)
+                if (lastTmInCall == true || lastAudioInCall || lastDialerVisible) {
+                    verified = true
+                    break
+                }
+            }
+        }
+
+        if (!verified && lastTmInCall == false && !lastAudioInCall && !lastDialerVisible) {
+            return err("Call to $target ($phone) did not initiate. Please check call permissions, default SIM, or dialer state.")
+        }
+        return ok(
+            "Calling $target ($phone)",
+            mapOf("phone" to phone, "method" to methodUsed, "verified" to verified.toString())
+        )
     }
 
     private suspend fun openWhatsAppChat(target: String, message: String): String {
@@ -839,6 +1010,96 @@ class DeviceIntentTool(
         return ok("Opened settings panel: $panel")
     }
 
+    suspend fun resolveUniqueContactForCall(target: String): Pair<String, String>? {
+        val query = target.trim()
+        if (query.isBlank()) return null
+        val digitsCount = query.count { it.isDigit() }
+        if (digitsCount >= 7 && query.none { it.isLetter() }) {
+            val cleaned = query.filter { it.isDigit() || it == '+' }
+            return cleaned to cleaned
+        }
+
+        val candidates = linkedMapOf<String, Pair<String, String>>() // normalizedTail -> (displayName, rawNumber)
+        fun normalizeTail(raw: String): String {
+            val digits = raw.filter { it.isDigit() }
+            return if (digits.length >= 10) digits.takeLast(10) else digits
+        }
+
+        val aliasMatches = runCatching {
+            dao.searchFactsLike(query, category = "contact_alias", limit = 5)
+        }.getOrDefault(emptyList())
+        for (fact in aliasMatches) {
+            val foundNum = Regex("\\+?[0-9][0-9\\s-]{5,}").find(fact.factValue)?.value
+            if (!foundNum.isNullOrBlank()) {
+                val cleaned = foundNum.replace(Regex("[\\s-]"), "")
+                val tail = normalizeTail(cleaned)
+                if (tail.isNotEmpty() && tail !in candidates) {
+                    val label = fact.factKey.substringAfter('.').ifBlank { query }
+                    candidates[tail] = label to cleaned
+                }
+            }
+        }
+
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            appContext.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$query%"),
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val displayName = cursor.getString(0)?.trim().orEmpty()
+                    val rawNumber = cursor.getString(1)?.trim().orEmpty()
+                    if (rawNumber.isBlank()) continue
+                    val cleaned = rawNumber.replace(Regex("[\\s-]"), "")
+                    val tail = normalizeTail(cleaned)
+                    if (tail.isNotEmpty() && tail !in candidates) {
+                        candidates[tail] = displayName.ifBlank { query } to cleaned
+                    }
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                appContext.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val displayName = cursor.getString(0)?.trim().orEmpty()
+                        val rawNumber = cursor.getString(1)?.trim().orEmpty()
+                        if (displayName.isBlank() || rawNumber.isBlank()) continue
+                        if (!isFuzzyContactMatch(query, displayName)) continue
+                        val cleaned = rawNumber.replace(Regex("[\\s-]"), "")
+                        val tail = normalizeTail(cleaned)
+                        if (tail.isNotEmpty() && tail !in candidates) {
+                            candidates[tail] = displayName to cleaned
+                        }
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.values.first()
+
+        // Prefer exact display-name match if unambiguous (single phone number)
+        val exactMatches = candidates.values.filter { it.first.equals(query, ignoreCase = true) }
+        if (exactMatches.size == 1) return exactMatches.first()
+        return null
+    }
+
     private suspend fun resolvePhoneNumber(target: String): String? {
         val digitsCount = target.count { it.isDigit() }
         if (digitsCount >= 6 && target.none { it.isLetter() }) {
@@ -852,7 +1113,7 @@ class DeviceIntentTool(
                 return foundNum.replace(Regex("[\\s-]"), "")
             }
         }
-        // Query ContactsContract if READ_CONTACTS is granted
+        // Query ContactsContract if READ_CONTACTS is granted (exact LIKE first, then phonetic/fuzzy fallback)
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -869,6 +1130,24 @@ class DeviceIntentTool(
                 if (cursor.moveToFirst()) {
                     val number = cursor.getString(1)?.trim()
                     if (!number.isNullOrBlank()) return number.replace(Regex("[\\s-]"), "")
+                }
+            }
+            appContext.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val displayName = cursor.getString(0)?.trim().orEmpty()
+                    val number = cursor.getString(1)?.trim().orEmpty()
+                    if (displayName.isNotBlank() && number.isNotBlank() && isFuzzyContactMatch(target, displayName)) {
+                        return number.replace(Regex("[\\s-]"), "")
+                    }
                 }
             }
         }
